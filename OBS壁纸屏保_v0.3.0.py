@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""OBS 壁纸屏保 v0.2.0
+"""OBS 壁纸屏保 v0.3.0
 
 在 Wallpaper Engine 的独立无边框窗口里播放壁纸，窗口标题固定，
 供 OBS 的“窗口采集”稳定捕获；通过 OBS WebSocket 查询源是否在活动，
 仅用来显示状态。只要 OBS 在运行，就让壁纸窗口保持打开（不管源有没有
 在用它），这样第一次配置时 OBS 的窗口下拉列表里一定能选到它。
 另有两种守护模式：手动 --run 常驻等待 OBS；--linked 由联动快捷方式启动，
-看到 OBS 退出后自动收尾结束。用同目录的 obs_link.py 一键关联/取消关联。
-仅使用 Python 标准库。
+看到 OBS 退出后自动收尾结束。用同目录的 obs_link.py 或打包版 EXE 一键关联。
+仅使用 Python 标准库；v0.3.0 起也可直接运行 PyInstaller 打出的独立 EXE。
 """
 from __future__ import annotations
 
@@ -32,8 +32,21 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 APP_NAME = "OBS壁纸屏保"
-APP_VERSION = "0.2.0"
-BASE_DIR = Path(__file__).resolve().parent
+APP_VERSION = "0.3.0"
+
+
+def _app_base_dir() -> Path:
+    """程序数据所在目录：源码运行看脚本位置，独立 EXE 看 EXE 所在目录。
+
+    PyInstaller 单文件版运行时会把内部模块解压到临时目录（__file__ 指向那里）。
+    config.json、日志和壁纸回执必须始终放在 EXE 旁边，而不是每次启动都变的临时目录。
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = _app_base_dir()
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"
 GUARDIAN_MUTEX_NAME = r"Local\OBSWallpaperScreensaver_Guardian"

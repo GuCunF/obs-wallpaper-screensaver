@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 """OBS 壁纸屏保 · 联动小助手（只使用 Python 标准库 + Windows 自带的 PowerShell）
 
+源码版由 python 运行；打包成独立 EXE 后，同一个文件和主程序一起编进 EXE，
+快捷方式直接指向 EXE，不再需要电脑上安装 Python。
+
 用法（一般由同目录的 .cmd 调用）：
   python -X utf8 obs_link.py --link     一键关联：把桌面/任务栏/开始菜单的 OBS 快捷方式
                                         改成先经过本助手；原快捷方式先备份，可一键恢复。
   python -X utf8 obs_link.py --unlink   一键取消关联：把原快捷方式还原。
   python -X utf8 obs_link.py --status   查看当前关联状态。
-  python -X utf8 obs_link.py --start    联动启动（由改过的 OBS 快捷方式用 pythonw 调用）：
-                                        没开 OBS 就先开 OBS，再在后台启动 --linked 守护。
+  python -X utf8 obs_link.py --start    联动启动（由改过的 OBS 快捷方式调用）：
+                                        没开 OBS 就先开 OBS，再启动联动守护。
+                                        源码版另起 pythonw 后台进程；独立 EXE 版
+                                        直接在同一个进程里守护，不再二次启动自己。
   python -X utf8 obs_link.py --pick-wallpaper
                                         桌面「换壁纸」入口：选壁纸并通知后台守护即时切换。
 
@@ -22,6 +27,7 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -33,8 +39,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-APP_DIR = Path(__file__).resolve().parent
-LAUNCHER_PATH = Path(__file__).resolve()
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+LAUNCHER_PATH = Path(sys.executable).resolve() if IS_FROZEN else Path(__file__).resolve()
+# PyInstaller 单文件版把内部模块放在 _MEIPASS；主程序别名 obs_wp_main 在打包时生成。
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", str(APP_DIR))) if IS_FROZEN else APP_DIR
+EXE_CONSOLE_NAME = "OBS壁纸屏保.exe"
+EXE_BACKGROUND_NAME = "OBS壁纸屏保_后台.exe"
 STATE_PATH = APP_DIR / "obs_link_state.json"
 BACKUP_DIR = APP_DIR / "obs_link_backups"
 LOG_DIR = APP_DIR / "logs"
@@ -50,7 +61,9 @@ PICKER_DESCRIPTION = "OBS 壁纸屏保 · 换壁纸（OBS 不用改采集设置�
 # 找主程序、加载主程序
 # ---------------------------------------------------------------------------
 
-def find_main_script(base_dir: Path = APP_DIR) -> Path:
+def find_main_script(base_dir: Optional[Path] = None) -> Path:
+    if base_dir is None:
+        base_dir = APP_DIR
     candidates: list[tuple[tuple[int, ...], Path]] = []
     for path in Path(base_dir).glob("OBS壁纸屏保_v*.py"):
         match = MAIN_RE.match(path.name)
@@ -61,8 +74,11 @@ def find_main_script(base_dir: Path = APP_DIR) -> Path:
     return max(candidates, key=lambda item: (item[0], item[1].name))[1]
 
 
-def load_main_module(base_dir: Path = APP_DIR) -> tuple[Any, Path]:
-    main_path = find_main_script(base_dir)
+def load_main_module(base_dir: Optional[Path] = None) -> tuple[Any, Path]:
+    if IS_FROZEN:
+        # 打包时 build_exe.py 把带版本号的主程序复制成 obs_wp_main 一起编进 EXE。
+        return importlib.import_module("obs_wp_main"), Path(sys.executable).resolve()
+    main_path = find_main_script(base_dir if base_dir is not None else APP_DIR)
     spec = importlib.util.spec_from_file_location("obs_wp_main_for_link", main_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"加载主程序失败：{main_path}")
@@ -73,6 +89,9 @@ def load_main_module(base_dir: Path = APP_DIR) -> tuple[Any, Path]:
 
 
 def pythonw_path() -> Path:
+    if IS_FROZEN:
+        # 后台守护用无黑框的「后台」EXE，和界面用的控制台 EXE 放在一起。
+        return APP_DIR / EXE_BACKGROUND_NAME
     exe = Path(sys.executable).resolve()
     if exe.name.lower() == "pythonw.exe":
         return exe
@@ -82,6 +101,8 @@ def pythonw_path() -> Path:
 
 def python_console_path(pythonw: Optional[str] = None) -> Path:
     """找用来显示“换壁纸”控制台的 python.exe；找不到就退回当前解释器。"""
+    if IS_FROZEN:
+        return APP_DIR / EXE_CONSOLE_NAME
     if pythonw:
         exe = Path(str(pythonw))
         if exe.name.lower() == "python.exe":
@@ -201,6 +222,13 @@ def _norm_path(value: str) -> str:
 def is_our_link(info: dict[str, Any], launcher_path: Path = LAUNCHER_PATH) -> bool:
     target = _norm_path(info.get("target", ""))
     args = str(info.get("arguments", "") or "")
+    launcher_path = Path(launcher_path)
+    if launcher_path.suffix.lower() == ".exe":
+        # v0.3.0 独立 EXE：快捷方式直接指向无黑框的「后台」EXE，参数只有 --start。
+        return (
+            Path(target).name.lower() == EXE_BACKGROUND_NAME.lower()
+            and args.strip().lower() == "--start"
+        )
     return (
         Path(target).name == "pythonw.exe"
         and launcher_path.name.lower() in args.lower()
@@ -211,6 +239,13 @@ def is_our_link(info: dict[str, Any], launcher_path: Path = LAUNCHER_PATH) -> bo
 def is_our_picker_link(info: dict[str, Any], launcher_path: Path = LAUNCHER_PATH) -> bool:
     target = _norm_path(info.get("target", ""))
     args = str(info.get("arguments", "") or "").lower()
+    launcher_path = Path(launcher_path)
+    if launcher_path.suffix.lower() == ".exe":
+        # 换壁纸需要显示控制台窗口，所以指向控制台主 EXE。
+        return (
+            Path(target).name.lower() == launcher_path.name.lower()
+            and args.strip() == "--pick-wallpaper"
+        )
     return (
         Path(target).name in ("python.exe", "pythonw.exe")
         and launcher_path.name.lower() in args
@@ -269,6 +304,13 @@ def _load_state(state_path: Path) -> Optional[dict[str, Any]]:
 
 
 def _link_spec(obs_exe: str, pythonw: str, launcher_path: Path) -> dict[str, Any]:
+    if Path(launcher_path).suffix.lower() == ".exe":
+        return {
+            "target": pythonw,
+            "arguments": "--start",
+            "working_directory": str(Path(launcher_path).parent),
+            "icon_location": f"{obs_exe},0",
+        }
     return {
         "target": pythonw,
         "arguments": f'"{launcher_path}" --start',
@@ -287,6 +329,13 @@ def _apply_link(path: Path, obs_exe: str, pythonw: str, launcher_path: Path,
 
 
 def _picker_spec(python_exe: str, launcher_path: Path, icon_location: str) -> dict[str, Any]:
+    if Path(launcher_path).suffix.lower() == ".exe":
+        return {
+            "target": python_exe,
+            "arguments": "--pick-wallpaper",
+            "working_directory": str(Path(launcher_path).parent),
+            "icon_location": icon_location,
+        }
     return {
         "target": python_exe,
         "arguments": f'-X utf8 "{launcher_path}" --pick-wallpaper',
@@ -365,22 +414,23 @@ def link_shortcuts(
     dirs = dirs or default_dirs()
     state_path = Path(state_path)
     backup_dir = Path(backup_dir)
+    launcher_path = Path(launcher_path).resolve()
+    exe_mode = launcher_path.suffix.lower() == ".exe"
     pythonw = str(pythonw or pythonw_path())
     python_exe = str(python or python_console_path(pythonw))
     if not Path(python_exe).is_file():
-        out(f"找不到 python.exe：{python_exe}")
+        out(f"找不到程序：{python_exe}" if exe_mode else f"找不到 python.exe：{python_exe}")
         return 1
-    launcher_path = Path(launcher_path).resolve()
     obs_exe = str(Path(obs_exe).resolve())
     picker_icon_location = str(picker_icon or f"{python_exe},0")
     if not Path(obs_exe).is_file():
         out(f"找不到 OBS 程序：{obs_exe}")
         return 1
     if not Path(pythonw).is_file():
-        out(f"找不到 pythonw.exe：{pythonw}")
+        out(f"找不到后台程序：{pythonw}" if exe_mode else f"找不到 pythonw.exe：{pythonw}")
         return 1
     if not launcher_path.is_file():
-        out(f"找不到联动助手：{launcher_path}")
+        out(f"找不到主程序：{launcher_path}" if exe_mode else f"找不到联动助手：{launcher_path}")
         return 1
 
     existing_state = _load_state(state_path)
@@ -422,7 +472,7 @@ def link_shortcuts(
         existing_state["pythonw"] = pythonw
         existing_state["python"] = python_exe
         existing_state["launcher"] = str(launcher_path)
-        existing_state["version"] = 2
+        existing_state["version"] = 3
         _atomic_write_json(state_path, existing_state)
         out("这些入口已经关联过了（已刷新为当前程序位置）：")
         for entry in existing_state["shortcuts"]:
@@ -466,7 +516,7 @@ def link_shortcuts(
 
     backup_dir.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, Any] = {
-        "version": 2,
+        "version": 3,
         "obs_exe": obs_exe,
         "pythonw": pythonw,
         "python": python_exe,
@@ -666,9 +716,9 @@ def start_linked(
     base_dir = Path(base_dir)
     try:
         if module is None:
-            module, main_py = load_main_module(base_dir)
+            module, main_py = load_main_module()
         else:
-            main_py = find_main_script(base_dir)
+            main_py = Path(sys.executable).resolve() if IS_FROZEN else find_main_script(base_dir)
         cfg = module.load_config(base_dir / "config.json")
         obs_exe = module.discover_obs(str(cfg.get("obs_path") or ""))
         if not obs_exe or not Path(obs_exe).is_file():
@@ -680,6 +730,16 @@ def start_linked(
             popen([obs_exe], cwd=str(Path(obs_exe).parent), close_fds=True)
         else:
             _runtime_log(base_dir, "联动启动：OBS 已经在运行，直接确保后台守护启动")
+        if IS_FROZEN:
+            # 独立 EXE 版：不再启动第二个自己。
+            # PyInstaller 单文件 EXE 如果启动自身副本并马上退出，会提前清理
+            # 解压目录，轻则副进程缺库，重则弹“Failed to remove temporary directory”。
+            # 这里直接在本进程进入 --linked 守护：OBS 退出时它自然结束，
+            # 由外层引导程序完成唯一一次临时目录清理。
+            _runtime_log(base_dir, "联动启动：转入联动守护（同一进程）")
+            rc = int(module.main(["--linked"]) or 0)
+            _runtime_log(base_dir, f"联动守护已结束，返回码={rc}")
+            return rc
         pyw = str(pythonw or pythonw_path())
         cmd = [pyw, str(main_py), "--linked"]
         proc = popen(
@@ -726,7 +786,7 @@ def pick_wallpaper_cli() -> int:
         return 2
     rc = 1
     try:
-        module, _main_py = load_main_module(APP_DIR)
+        module, _main_py = load_main_module()
         module.setup_logging()
         config_path = APP_DIR / "config.json"
         cfg = module.load_config(config_path)
@@ -765,7 +825,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     emit("  OBS 壁纸屏保 · 一键关联")
     emit("=" * 58)
     try:
-        module, _main_py = load_main_module(APP_DIR)
+        module, _main_py = load_main_module()
         cfg = module.load_config(APP_DIR / "config.json")
         obs_exe = module.discover_obs(str(cfg.get("obs_path") or ""))
         we = module.discover_we(str(cfg.get("we_path") or ""))
@@ -776,7 +836,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         emit("没找到 OBS。请确认 OBS 已安装；也可以在 config.json 的 obs_path 填入 obs64.exe 的完整路径后再试。")
         return 1
     emit(f"找到 OBS：{obs_exe}")
-    emit(f"主程序：{find_main_script(APP_DIR).name}")
+    emit(f"主程序：{LAUNCHER_PATH.name}（独立 EXE 版）" if IS_FROZEN else f"主程序：{find_main_script(APP_DIR).name}")
     emit("")
     picker_icon = f"{we['control_exe']},0" if we and we.get("control_exe") else None
     return link_shortcuts(obs_exe, picker_icon=picker_icon, out=emit)

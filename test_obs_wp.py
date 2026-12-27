@@ -865,6 +865,197 @@ class ObsLinkTests(unittest.TestCase):
         self.assertTrue((self.dirs["start_menu"] / "换壁纸.lnk").exists())
 
 
+class ExeShortcutTests(unittest.TestCase):
+    """v0.3.0 独立 EXE 模式：快捷方式直接指向 EXE，不依赖 Python；旧关联可平滑升级。"""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="obs_link_exe_"))
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.dirs = {
+            "desktop": self.tmp / "Desktop",
+            "taskbar": self.tmp / "TaskBar",
+            "start_menu": self.tmp / "Programs",
+        }
+        for folder in self.dirs.values():
+            folder.mkdir(parents=True)
+        self.obs_dir = self.tmp / "OBS"
+        self.obs_dir.mkdir()
+        self.obs_exe = self.obs_dir / "obs64.exe"
+        self.obs_exe.write_bytes(b"fake-obs-for-exe-link-test")
+        self.app_dir = self.tmp / "App"
+        self.app_dir.mkdir()
+        self.console = self.app_dir / obs_link.EXE_CONSOLE_NAME
+        self.console.write_bytes(b"fake-console-exe-for-link-test")
+        self.background = self.app_dir / obs_link.EXE_BACKGROUND_NAME
+        self.background.write_bytes(b"fake-background-exe-for-link-test")
+        self.py_dir = self.tmp / "Python"
+        self.py_dir.mkdir()
+        self.pyw = self.py_dir / "pythonw.exe"
+        self.pyw.write_bytes(b"fake-pythonw")
+        self.py = self.py_dir / "python.exe"
+        self.py.write_bytes(b"fake-python")
+        self.state = self.tmp / "state" / "obs_link_state.json"
+        self.backup = self.tmp / "state" / "obs_link_backups"
+        obs_link.write_shortcut(
+            self.dirs["desktop"] / "OBS.lnk", str(self.obs_exe), "--original",
+            str(self.obs_dir), f"{self.obs_exe},0", "原版 OBS", 1,
+        )
+        shutil.copy2(self.dirs["desktop"] / "OBS.lnk", self.dirs["taskbar"] / "OBS.lnk")
+        self.orig_desktop = (self.dirs["desktop"] / "OBS.lnk").read_bytes()
+        self.orig_taskbar = (self.dirs["taskbar"] / "OBS.lnk").read_bytes()
+
+    def _link_exe(self):
+        msgs = []
+        rc = obs_link.link_shortcuts(
+            str(self.obs_exe), dirs=self.dirs, state_path=self.state, backup_dir=self.backup,
+            pythonw=str(self.background), python=str(self.console),
+            picker_icon=f"{self.obs_exe},0", launcher_path=self.console,
+            out=lambda *a: msgs.append(" ".join(str(x) for x in a)),
+        )
+        return rc, "\n".join(msgs)
+
+    def _link_python(self):
+        msgs = []
+        rc = obs_link.link_shortcuts(
+            str(self.obs_exe), dirs=self.dirs, state_path=self.state, backup_dir=self.backup,
+            pythonw=str(self.pyw), python=str(self.py),
+            picker_icon=f"{self.obs_exe},0", launcher_path=BASE / "obs_link.py",
+            out=lambda *a: msgs.append(" ".join(str(x) for x in a)),
+        )
+        return rc, "\n".join(msgs)
+
+    @staticmethod
+    def _read(path):
+        return obs_link.read_shortcuts([path])[os.path.normcase(os.path.abspath(str(path)))]
+
+    def test_exe_shortcuts_need_no_python_and_unlink_restores(self):
+        rc, out = self._link_exe()
+        self.assertEqual(rc, 0, out)
+        obs_paths = [
+            self.dirs["desktop"] / "OBS.lnk",
+            self.dirs["taskbar"] / "OBS.lnk",
+            self.dirs["start_menu"] / "OBS Studio.lnk",
+        ]
+        for path in obs_paths:
+            info = self._read(path)
+            self.assertEqual(info["target"].lower(), str(self.background).lower())
+            self.assertEqual(info["arguments"], "--start")
+            self.assertEqual(info["working_directory"], str(self.app_dir))
+            self.assertNotIn("python", info["target"].lower())
+            self.assertNotIn(".py", info["arguments"].lower())
+            self.assertEqual(info["icon_location"].lower(), f"{self.obs_exe},0".lower())
+        picker_paths = [
+            self.dirs["desktop"] / "换壁纸.lnk",
+            self.dirs["start_menu"] / "换壁纸.lnk",
+        ]
+        for path in picker_paths:
+            info = self._read(path)
+            self.assertEqual(info["target"].lower(), str(self.console).lower())
+            self.assertEqual(info["arguments"], "--pick-wallpaper")
+            self.assertEqual(info["working_directory"], str(self.app_dir))
+            self.assertNotIn("python", info["target"].lower())
+            self.assertEqual(info["icon_location"].lower(), f"{self.obs_exe},0".lower())
+            self.assertEqual(info["description"], obs_link.PICKER_DESCRIPTION)
+
+        state = obs_link._load_state(self.state)
+        self.assertEqual(state["version"], 3)
+        self.assertEqual(state["launcher"], str(self.console.resolve()))
+        self.assertEqual(len(state["shortcuts"]), 5)
+        msgs = []
+        self.assertEqual(obs_link.status_shortcuts(state_path=self.state, out=msgs.append), 0)
+        self.assertEqual(sum("正常" in line for line in msgs), 5)
+
+        # 后台 EXE 不能拿来当 OBS 入口（那样会弹黑框）；只有「后台」EXE + --start 才算我们的。
+        self.assertFalse(obs_link.is_our_link(
+            {"target": str(self.console), "arguments": "--start"}, self.console,
+        ))
+        self.assertTrue(obs_link.is_our_link(
+            {"target": str(self.background), "arguments": "--start"}, self.console,
+        ))
+        self.assertFalse(obs_link.is_our_picker_link(
+            {"target": str(self.background), "arguments": "--pick-wallpaper"}, self.console,
+        ))
+
+        rc2, out2 = self._link_exe()
+        self.assertEqual(rc2, 0, out2)
+        self.assertIn("已经关联过", out2)
+        self.assertEqual(len(obs_link._load_state(self.state)["shortcuts"]), 5)
+        unlink_msgs = []
+        rc3 = obs_link.unlink_shortcuts(
+            state_path=self.state, backup_dir=self.backup, launcher_path=self.console, out=unlink_msgs.append,
+        )
+        self.assertEqual(rc3, 0, unlink_msgs)
+        self.assertEqual((self.dirs["desktop"] / "OBS.lnk").read_bytes(), self.orig_desktop)
+        self.assertEqual((self.dirs["taskbar"] / "OBS.lnk").read_bytes(), self.orig_taskbar)
+        self.assertFalse(obs_paths[2].exists())
+        self.assertFalse(picker_paths[0].exists())
+        self.assertFalse(picker_paths[1].exists())
+        self.assertFalse(self.state.exists())
+
+    def test_old_python_shortcuts_upgrade_to_exe_without_rebackup(self):
+        rc, out = self._link_python()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("pythonw.exe", self._read(self.dirs["desktop"] / "OBS.lnk")["target"].lower())
+        state = obs_link._load_state(self.state)
+        state["version"] = 2  # 模拟 v0.2.0 留下的记录
+        obs_link._atomic_write_json(self.state, state)
+        backup_before = {p.name: p.read_bytes() for p in self.backup.glob("*")}
+
+        rc2, out2 = self._link_exe()
+        self.assertEqual(rc2, 0, out2)
+        self.assertIn("已经关联过", out2)
+        self.assertEqual(len(obs_link._load_state(self.state)["shortcuts"]), 5)
+        self.assertEqual({p.name: p.read_bytes() for p in self.backup.glob("*")}, backup_before)
+        self.assertEqual(self._read(self.dirs["desktop"] / "OBS.lnk")["target"].lower(), str(self.background).lower())
+        self.assertEqual(self._read(self.dirs["desktop"] / "OBS.lnk")["arguments"], "--start")
+        self.assertEqual(self._read(self.dirs["desktop"] / "换壁纸.lnk")["target"].lower(), str(self.console).lower())
+        self.assertEqual(self._read(self.dirs["desktop"] / "换壁纸.lnk")["arguments"], "--pick-wallpaper")
+        msgs = []
+        self.assertEqual(obs_link.status_shortcuts(state_path=self.state, out=msgs.append), 0)
+
+    def test_frozen_entry_uses_bundled_main_and_exe_commands(self):
+        fake_main = types.ModuleType("obs_wp_main")
+        fake_main.marker = "bundled"
+        with mock.patch.dict(sys.modules, {"obs_wp_main": fake_main}), mock.patch.object(obs_link, "IS_FROZEN", True):
+            module, main_path = obs_link.load_main_module()
+            self.assertIs(module, fake_main)
+            self.assertEqual(main_path, pathlib.Path(sys.executable).resolve())
+            self.assertEqual(obs_link.pythonw_path().name, obs_link.EXE_BACKGROUND_NAME)
+            self.assertEqual(obs_link.python_console_path().name, obs_link.EXE_CONSOLE_NAME)
+
+        # 独立 EXE 版 --start：在本进程直接进入联动守护，不再启动第二个自己。
+        # 之前二次启动 PyInstaller 单文件副本会在退出时留下解压目录并弹警告框。
+        for running, expect_popen in ((True, 0), (False, 1)):
+            with self.subTest(obs_running=running):
+                rows = [types.SimpleNamespace(name="obs64.exe")] if running else []
+                guard_calls = []
+                fake_module = types.SimpleNamespace(
+                    load_config=lambda _path: {"obs_path": str(self.obs_exe)},
+                    discover_obs=lambda _p: str(self.obs_exe),
+                    get_process_snapshot=lambda: rows,
+                    OBS_PROCESS_NAMES=("obs64.exe",),
+                    main=lambda argv: guard_calls.append(list(argv)) or 7,
+                )
+                calls = []
+
+                def fake_popen(args, **kwargs):
+                    calls.append((list(args), kwargs))
+                    return types.SimpleNamespace(pid=7000 + len(calls))
+
+                with mock.patch.object(obs_link, "IS_FROZEN", True):
+                    rc = obs_link.start_linked(
+                        base_dir=self.tmp, pythonw=str(self.background), popen=fake_popen, module=fake_module,
+                    )
+                self.assertEqual(rc, 7)
+                self.assertEqual(guard_calls, [["--linked"]])
+                self.assertEqual(len(calls), expect_popen)  # 只可能拉起 OBS 本身
+                if expect_popen:
+                    self.assertEqual(calls[0][0], [str(self.obs_exe)])
+                log = (self.tmp / "logs" / "联动启动日志.log").read_text(encoding="utf-8")
+                self.assertIn("转入联动守护（同一进程）", log)
+                self.assertIn("返回码=7", log)
+
+
 class WallpaperPickerTests(unittest.TestCase):
     """v0.2.0 桌面「换壁纸」的清单选择、筛选和回执等待（不启动 WE/OBS）。"""
 

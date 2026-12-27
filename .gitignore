@@ -8,3 +8,6 @@ obs_link_state.json
 obs_link_backups/
 _backup/
 wallpaper_switch_status.json
+.venv_build/
+build_exe/
+assets/app.ico

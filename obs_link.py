@@ -18,8 +18,9 @@
 
 联动后的效果：
   * 点击 OBS 图标 → OBS 和壁纸屏保守护一起起来，没有黑框，任务栏仍只有你熟悉的 OBS。
-  * 关闭 OBS → 守护发现 OBS 退出，自动收起壁纸窗口并结束自己，不用手动关闭。
-  * 没有 OBS 在运行时，这个助手不会留下常驻进程（只会有你正在用的 OBS）。
+  * 关闭 OBS → 壁纸窗口先收起，右下角托盘图标和守护保留 10 分钟（每秒检查一次）：
+    期间重新打开 OBS 会自动继续；连续关闭满 10 分钟仍未回来，守护才自动退出。
+  * 守护运行期间托盘有图标，左键或右键点它选“退出壁纸屏保”可随时退出（不会关 OBS）。
 """
 from __future__ import annotations
 
@@ -594,7 +595,9 @@ def link_shortcuts(
     out("")
     out("联动后的效果：")
     out("  · 点 OBS 图标：先开 OBS，再在后台自动启动壁纸屏保（没有黑框，不打扰你）。")
-    out("  · 关闭 OBS：壁纸窗口自动收起，后台守护自动结束，不用手动关。")
+    out("  · 关闭 OBS：壁纸窗口先自动收起，右下角托盘图标和守护再等 10 分钟（每秒检查一次）。")
+    out("    10 分钟内重新打开 OBS 会自动继续；超过 10 分钟还没回来，守护才自动退出。")
+    out("  · 想立刻退出：左键或右键点右下角托盘图标，选“退出壁纸屏保（不关闭 OBS）”。")
     out("  · OBS 已经在运行时再点图标：不会重复开 OBS，也不会重复开守护。")
     out("  · 桌面多了一个「换壁纸」图标：双击选壁纸，正在显示的画面马上跟着换，OBS 不用改设置。")
     out(f"原来的快捷方式已原样备份到：{backup_dir}")
@@ -734,8 +737,8 @@ def start_linked(
             # 独立 EXE 版：不再启动第二个自己。
             # PyInstaller 单文件 EXE 如果启动自身副本并马上退出，会提前清理
             # 解压目录，轻则副进程缺库，重则弹“Failed to remove temporary directory”。
-            # 这里直接在本进程进入 --linked 守护：OBS 退出时它自然结束，
-            # 由外层引导程序完成唯一一次临时目录清理。
+            # 这里直接在本进程进入 --linked 守护：OBS 关闭后先等 10 分钟宽限，
+            # 超时或从托盘退出后自然结束，由外层引导程序完成唯一一次临时目录清理。
             _runtime_log(base_dir, "联动启动：转入联动守护（同一进程）")
             rc = int(module.main(["--linked"]) or 0)
             _runtime_log(base_dir, f"联动守护已结束，返回码={rc}")
@@ -748,7 +751,7 @@ def start_linked(
             close_fds=True, creationflags=CREATE_NO_WINDOW,
         )
         pid = getattr(proc, "pid", None)
-        _runtime_log(base_dir, f"联动启动：已启动后台守护 pid={pid}；OBS 退出后它会自动结束")
+        _runtime_log(base_dir, f"联动启动：已启动后台守护 pid={pid}；OBS 关闭满 10 分钟宽限后才自动结束")
         return 0
     except Exception as exc:  # noqa: BLE001
         _runtime_log(base_dir, f"联动启动失败：{type(exc).__name__}: {exc}")

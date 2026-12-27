@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
-"""OBS 壁纸屏保 v0.3.0
+"""OBS 壁纸屏保 v0.3.1
 
 在 Wallpaper Engine 的独立无边框窗口里播放壁纸，窗口标题固定，
 供 OBS 的“窗口采集”稳定捕获；通过 OBS WebSocket 查询源是否在活动，
 仅用来显示状态。只要 OBS 在运行，就让壁纸窗口保持打开（不管源有没有
 在用它），这样第一次配置时 OBS 的窗口下拉列表里一定能选到它。
-另有两种守护模式：手动 --run 常驻等待 OBS；--linked 由联动快捷方式启动，
-看到 OBS 退出后自动收尾结束。用同目录的 obs_link.py 或打包版 EXE 一键关联。
+另有两种启动方式：手动 --run 和联动 --linked。两者看到 OBS 退出后都先
+收起壁纸窗口，再保留 10 分钟（每秒检查一次），期间 OBS 回来就继续；
+满 10 分钟仍未回来才自动收尾结束。手动方式若启动时 OBS 还没开，会一直
+等到它出现（或手动退出）。守护运行期间在系统右下角
+通知区域显示托盘图标，左键或右键点它即可选择退出（不会关闭 OBS）。
+用同目录的 obs_link.py 或打包版 EXE 一键关联。
 仅使用 Python 标准库；v0.3.0 起也可直接运行 PyInstaller 打出的独立 EXE。
 """
 from __future__ import annotations
@@ -32,7 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 APP_NAME = "OBS壁纸屏保"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 
 
 def _app_base_dir() -> Path:
@@ -52,6 +56,11 @@ LOG_DIR = BASE_DIR / "logs"
 GUARDIAN_MUTEX_NAME = r"Local\OBSWallpaperScreensaver_Guardian"
 SWITCH_STATUS_NAME = "wallpaper_switch_status.json"
 PICKER_WAIT_SECONDS = 45.0
+# 两种守护模式通用：OBS 真正运行过之后又关闭，壁纸窗口先收起；守护和托盘图标再保留
+# 10 分钟。这期间改为每秒检查一次 OBS 进程，OBS 回来就继续守护并重新开窗；
+# 连续关闭满 10 分钟仍未回来，守护就自动退出，托盘图标一起收起。
+LINKED_STOP_GRACE_SECONDS = 600.0
+LINKED_ABSENT_POLL_SECONDS = 1.0
 
 DEFAULT_CONFIG = {
     "config_version": 1,
@@ -1400,6 +1409,266 @@ class WallpaperController:
 
 
 # ---------------------------------------------------------------------------
+# 右下角托盘图标（纯 ctypes，不依赖第三方库）
+# ---------------------------------------------------------------------------
+TRAY_WINDOW_CLASS = "OBSWallpaperScreensaverTrayWnd"
+TRAY_WINDOW_TITLE = APP_NAME + " 托盘"
+TRAY_CALLBACK_MESSAGE = 0x8000 + 0x4F42  # WM_APP + 自定义值；发给隐藏窗口的消息
+TRAY_STATUS_COMMAND = 40010
+TRAY_EXIT_COMMAND = 40011
+TRAY_TOOLTIP = f"{APP_NAME} v{APP_VERSION} — 点此退出（不关闭 OBS）"
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+WM_NULL = 0x0000
+WM_COMMAND = 0x0111
+WM_CONTEXTMENU = 0x007B
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+NIF_MESSAGE = 0x00000001
+NIF_ICON = 0x00000002
+NIF_TIP = 0x00000004
+NIM_ADD = 0x00000000
+NIM_DELETE = 0x00000002
+MF_STRING = 0x00000000
+MF_GRAYED = 0x00000001
+MF_SEPARATOR = 0x00000800
+TPM_RIGHTBUTTON = 0x0002
+TPM_BOTTOMALIGN = 0x0020
+TPM_RETURNCMD = 0x0100
+PM_REMOVE = 0x0001
+
+
+if IS_WINDOWS:
+    _TRAY_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+    class _TrayGuid(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wt.DWORD),
+            ("Data2", wt.WORD),
+            ("Data3", wt.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class _TrayNotifyIconDataW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("hWnd", wt.HWND),
+            ("uID", wt.UINT),
+            ("uFlags", wt.UINT),
+            ("uCallbackMessage", wt.UINT),
+            ("hIcon", wt.HICON),
+            ("szTip", wt.WCHAR * 128),
+            ("dwState", wt.DWORD),
+            ("dwStateMask", wt.DWORD),
+            ("szInfo", wt.WCHAR * 256),
+            ("uVersion", wt.UINT),
+            ("szInfoTitle", wt.WCHAR * 64),
+            ("dwInfoFlags", wt.DWORD),
+            ("guidItem", _TrayGuid),
+            ("hBalloonIcon", wt.HICON),
+        ]
+
+    class _TrayWndClassExW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.UINT),
+            ("style", wt.UINT),
+            ("lpfnWndProc", _TRAY_WNDPROC),
+            ("cbClsExtra", ctypes.c_int),
+            ("cbWndExtra", ctypes.c_int),
+            ("hInstance", wt.HINSTANCE),
+            ("hIcon", wt.HICON),
+            ("hCursor", wt.HANDLE),
+            ("hbrBackground", wt.HBRUSH),
+            ("lpszMenuName", wt.LPCWSTR),
+            ("lpszClassName", wt.LPCWSTR),
+            ("hIconSm", wt.HICON),
+        ]
+
+    _tray_shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _tray_hinst_type = wt.HINSTANCE
+    kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wt.HINSTANCE
+    user32.LoadIconW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+    user32.LoadIconW.restype = wt.HICON
+    user32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+    user32.LoadCursorW.restype = wt.HANDLE
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(_TrayWndClassExW)]
+    user32.RegisterClassExW.restype = wt.ATOM
+    user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+    user32.UnregisterClassW.restype = wt.BOOL
+    user32.CreateWindowExW.argtypes = [
+        wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wt.HWND
+    user32.DestroyWindow.argtypes = [wt.HWND]
+    user32.DestroyWindow.restype = wt.BOOL
+    user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.PeekMessageW.argtypes = [ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
+    user32.PeekMessageW.restype = wt.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wt.MSG)]
+    user32.TranslateMessage.restype = wt.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wt.MSG)]
+    user32.DispatchMessageW.restype = ctypes.c_ssize_t
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+    user32.GetCursorPos.restype = wt.BOOL
+    user32.SetForegroundWindow.argtypes = [wt.HWND]
+    user32.SetForegroundWindow.restype = wt.BOOL
+    user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    user32.PostMessageW.restype = wt.BOOL
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wt.HMENU
+    user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+    user32.AppendMenuW.restype = wt.BOOL
+    user32.TrackPopupMenuEx.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int, wt.HWND, wt.LPVOID]
+    user32.TrackPopupMenuEx.restype = wt.UINT
+    user32.DestroyMenu.argtypes = [wt.HMENU]
+    user32.DestroyMenu.restype = wt.BOOL
+    user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wt.UINT
+    _tray_shell32.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(_TrayNotifyIconDataW)]
+    _tray_shell32.Shell_NotifyIconW.restype = wt.BOOL
+
+
+class TrayIcon:
+    """系统右下角通知区域的托盘图标（一个隐藏消息窗口 + 一项菜单）。
+
+    左键或右键点击图标都会弹出菜单；目前菜单只有“退出壁纸屏保（不关闭 OBS）”。
+    选退出只会把 ``exit_requested`` 置为 True，由 Guardian 主循环统一收尾，
+    这样壁纸窗口、互斥量和临时目录都能按正常路径清理。
+    """
+
+    def __init__(self, tooltip: str = TRAY_TOOLTIP):
+        if not IS_WINDOWS:
+            raise OSError("托盘图标只支持 Windows")
+        self.exit_requested = False
+        self.hwnd: Optional[int] = None
+        self._icon_added = False
+        self._class_registered = False
+        self._wndproc_ref: Any = None
+        self._hinst: Any = None
+        self._nid: Optional[_TrayNotifyIconDataW] = None
+        self._taskbar_created_msg = 0
+        self._create(str(tooltip))
+
+    def _create(self, tooltip: str) -> None:
+        self._hinst = kernel32.GetModuleHandleW(None)
+        # 优先用打包进 EXE 的应用图标（RT_GROUP_ICON 的 1 号）；源码运行时退回到系统图标。
+        hicon = user32.LoadIconW(self._hinst, ctypes.c_void_p(1))
+        if not hicon:
+            hicon = user32.LoadIconW(None, ctypes.c_void_p(32512))
+        self._wndproc_ref = _TRAY_WNDPROC(self._wndproc)
+        wc = _TrayWndClassExW()
+        wc.cbSize = ctypes.sizeof(_TrayWndClassExW)
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.hInstance = self._hinst
+        wc.hIcon = hicon
+        wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))
+        wc.lpszClassName = TRAY_WINDOW_CLASS
+        wc.hIconSm = hicon
+        atom = user32.RegisterClassExW(ctypes.byref(wc))
+        if not atom:
+            raise OSError(f"注册托盘窗口类失败（错误码 {ctypes.get_last_error()}）")
+        self._class_registered = True
+        hwnd = user32.CreateWindowExW(
+            0, TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE, 0,
+            0, 0, 0, 0, None, None, self._hinst, None,
+        )
+        if not hwnd:
+            err = ctypes.get_last_error()
+            self.close()
+            raise OSError(f"创建托盘消息窗口失败（错误码 {err}）")
+        self.hwnd = int(hwnd)
+        self._taskbar_created_msg = int(user32.RegisterWindowMessageW("TaskbarCreated"))
+        nid = _TrayNotifyIconDataW()
+        nid.cbSize = ctypes.sizeof(_TrayNotifyIconDataW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = TRAY_CALLBACK_MESSAGE
+        nid.hIcon = hicon
+        nid.szTip = tooltip[:127]
+        self._nid = nid
+        if not _tray_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+            err = ctypes.get_last_error()
+            self.close()
+            raise OSError(f"向任务栏添加托盘图标失败（错误码 {err}）")
+        self._icon_added = True
+
+    def _show_menu(self, hwnd: int) -> None:
+        menu = user32.CreatePopupMenu()
+        if not menu:
+            return
+        log.info("正在打开托盘菜单")
+        try:
+            # 第一行是灰色版号，纯提示；下面才是可点的退出项。
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, TRAY_STATUS_COMMAND, f"{APP_NAME} v{APP_VERSION}")
+            user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(menu, MF_STRING, TRAY_EXIT_COMMAND, "退出壁纸屏保（不关闭 OBS）")
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(hwnd)
+            cmd = user32.TrackPopupMenuEx(
+                menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                pt.x, pt.y, hwnd, None,
+            )
+            log.info("托盘菜单已关闭：返回命令=%s", int(cmd))
+            user32.PostMessageW(hwnd, WM_NULL, 0, 0)
+            if int(cmd) == TRAY_EXIT_COMMAND:
+                self.exit_requested = True
+        finally:
+            user32.DestroyMenu(menu)
+
+    def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        try:
+            msg_i = int(msg)
+            if msg_i == TRAY_CALLBACK_MESSAGE:
+                event = int(lparam) & 0xFFFF
+                # 只在按键松开时弹菜单；同一设备可能还会发 DBLCLK/CONTEXTMENU，忽略它们避免连弹两次。
+                if event in (WM_LBUTTONUP, WM_RBUTTONUP):
+                    self._show_menu(hwnd)
+                return 0
+            if msg_i == WM_COMMAND:
+                if (int(wparam) & 0xFFFF) == TRAY_EXIT_COMMAND:
+                    self.exit_requested = True
+                    return 0
+            if self._taskbar_created_msg and msg_i == int(self._taskbar_created_msg) and self._nid is not None:
+                # 资源管理器重启后通知区域会被清空，收到广播后把图标重新加回来。
+                _tray_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._nid))
+                return 0
+        except Exception:  # noqa: BLE001 - 窗口过程里绝不能把异常抛回 Windows
+            log.exception("处理托盘图标消息时出错")
+        return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
+
+    def pump(self) -> None:
+        """处理当前积压的窗口消息（点击图标、菜单命令等）。"""
+        if not self.hwnd:
+            return
+        msg = wt.MSG()
+        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def close(self) -> None:
+        """删除托盘图标并销毁隐藏窗口；重复调用也安全。"""
+        try:
+            if self._icon_added and self._nid is not None:
+                _tray_shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
+        finally:
+            self._icon_added = False
+            if self.hwnd:
+                user32.DestroyWindow(self.hwnd)
+                self.hwnd = None
+            if self._class_registered:
+                user32.UnregisterClassW(TRAY_WINDOW_CLASS, self._hinst)
+                self._class_registered = False
+            self._wndproc_ref = None
+
+
+# ---------------------------------------------------------------------------
 # 守护循环
 # ---------------------------------------------------------------------------
 class Guardian:
@@ -1573,23 +1842,45 @@ class Guardian:
         max_iterations: Optional[int] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         exit_when_obs_stops: bool = False,
-        start_grace: float = 20.0,
+        start_grace: Optional[float] = 20.0,
+        close_grace: float = LINKED_STOP_GRACE_SECONDS,
+        use_tray: bool = False,
+        tray_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
         """守护主循环。
 
-        exit_when_obs_stops=False（手动 --run）：OBS 不在时继续等，直到 Ctrl+C。
-        exit_when_obs_stops=True（联动 --linked）：启动后最多等 start_grace 秒让 OBS
-        出现；一旦看到过 OBS，之后 OBS 退出就自动收尾结束，不用手动关。
+        exit_when_obs_stops=True：一旦看到过 OBS，之后 OBS 关闭就收起壁纸窗口，
+        但保留守护和托盘图标 close_grace 秒（默认 600 秒 = 10 分钟）。这期间每秒检查
+        一次，OBS 回来就继续；连续关闭满 close_grace 秒仍未回来才自动退出。
+        手动 --run 与联动 --linked 都启用它；区别是联动只等 start_grace 秒（默认 20）
+        让 OBS 首次出现，而手动传 start_grace=None 表示 OBS 没开也一直等（可随时托盘退出）。
+        exit_when_obs_stops=False 仅供旧调用/测试，OBS 关闭后不自动退出。
+        close_grace=0 表示恢复“OBS 一关就立刻退出”的旧行为。
+        use_tray/tray_factory：正式运行传 use_tray=True 创建右下角托盘图标；测试可注入假对象。
         """
         host, port, password = resolve_ws_settings(self.cfg)
         source = str(self.cfg["obs_source_name"])
         title = str(self.cfg["window_title"])
         poll = self.poll
         self.out("")
-        self.out(f"开始守护（v{APP_VERSION}）：只要 OBS 在运行，就一直保留壁纸窗口；每 {poll:g} 秒顺便问一次 OBS“{source}”源有没有在用它。按 Ctrl+C 停止。")
+        self.out(f"开始守护（v{APP_VERSION}）：只要 OBS 在运行，就一直保留壁纸窗口；每 {poll:g} 秒顺便问一次 OBS“{source}”源有没有在用它。按 Ctrl+C 或点右下角托盘图标退出。")
         self.out(f"壁纸窗口标题固定为「{title}」，分辨率 {self.cfg['width']}×{self.cfg['height']}，放在所有屏幕之外。")
         self.out("OBS 暂时没用这个源时，窗口也不会关闭（没有画面是正常的），这样在 OBS 的窗口下拉列表里随时都能选到它。")
         log.info("守护启动：source=%s title=%s size=%sx%s we=%s", source, title, self.cfg['width'], self.cfg['height'], self.we.get("dir"))
+        tray: Optional[Any] = None
+        tray_factory_to_use = tray_factory
+        if tray_factory_to_use is None and use_tray:
+            tray_factory_to_use = TrayIcon
+        if tray_factory_to_use is not None:
+            try:
+                tray = tray_factory_to_use()
+            except Exception as exc:  # noqa: BLE001 - 托盘失败不应影响核心守护
+                tray = None
+                log.warning("托盘图标创建失败，继续无托盘守护：%s", exc)
+                self.out(f"提示：右下角托盘图标没能创建（{exc}），但不影响守护；可用 Ctrl+C 或正常停止。")
+            else:
+                self.out("右下角托盘图标已出现：左键或右键点它，选“退出壁纸屏保（不关闭 OBS）”即可退出。")
+                log.info("托盘图标已创建：hwnd=%s", getattr(tray, "hwnd", None))
         ws: Optional[ObsClient] = None
         next_ws_attempt = 0.0
         ws_warned = False
@@ -1597,6 +1888,8 @@ class Guardian:
         last_state: Optional[bool] = None
         obs_was_running: Optional[bool] = None
         obs_seen = False
+        obs_gone_since: Optional[float] = None
+        tray_exit = False
         started_at = time.monotonic()
         next_open_attempt = 0.0
         first_loop = True
@@ -1605,6 +1898,13 @@ class Guardian:
         wgc_warned = False
         try:
             while max_iterations is None or iteration < max_iterations:
+                if tray is not None:
+                    tray.pump()
+                    if tray.exit_requested:
+                        tray_exit = True
+                        self.out("收到托盘退出请求 → 正在关闭壁纸窗口并退出守护（OBS 不受影响）。")
+                        log.info("收到托盘图标退出请求，停止守护")
+                        break
                 iteration += 1
                 now = time.monotonic()
                 procs = get_process_snapshot()
@@ -1631,10 +1931,27 @@ class Guardian:
                     wgc_checked = False
                     if exit_when_obs_stops:
                         if obs_seen:
-                            self.out("OBS 已退出 → 联动守护自动结束，壁纸窗口已收起，不用手动关闭。")
-                            log.info("联动守护：OBS 已退出，自动结束")
-                            break
-                        if time.monotonic() - started_at >= start_grace:
+                            if close_grace <= 0:
+                                self.out("OBS 已退出 → 联动守护自动结束，壁纸窗口已收起，不用手动关闭。")
+                                log.info("联动守护：OBS 已退出，自动结束")
+                                break
+                            if obs_gone_since is None:
+                                obs_gone_since = now
+                                grace_label = f"{close_grace / 60:g} 分钟" if close_grace >= 60 else f"{close_grace:g} 秒"
+                                self.out(
+                                    f"OBS 已关闭 → 壁纸窗口先收起，守护和托盘图标保留 {grace_label}（每秒检查一次）；"
+                                    f"OBS 回来会自动继续，满 {grace_label}仍未回来就自动退出。"
+                                )
+                                log.info("守护：检测到 OBS 已关闭，保留 %g 秒宽限，改为每秒检查一次", close_grace)
+                            elapsed = max(0.0, now - obs_gone_since)
+                            if elapsed >= close_grace:
+                                grace_label = f"{close_grace / 60:g} 分钟" if close_grace >= 60 else f"{close_grace:g} 秒"
+                                self.out(f"OBS 已连续关闭 {elapsed:.0f} 秒（满 {grace_label}）仍未回来 → 守护自动退出，托盘图标一起收起。")
+                                log.info("守护：OBS 已连续关闭 %.1f 秒（宽限 %g 秒），自动退出", elapsed, close_grace)
+                                break
+                            sleep_fn(LINKED_ABSENT_POLL_SECONDS)
+                            continue
+                        if start_grace is not None and time.monotonic() - started_at >= start_grace:
                             self.out(f"联动守护等了 {start_grace:g} 秒仍没看到 OBS 启动 → 自动退出。")
                             log.info("联动守护：等待 OBS 启动超时（%g 秒），退出", start_grace)
                             break
@@ -1642,6 +1959,10 @@ class Guardian:
                     continue
                 obs_was_running = True
                 obs_seen = True
+                if obs_gone_since is not None:
+                    self.out("OBS 已重新运行 → 继续守护，并重新打开壁纸窗口。")
+                    log.info("联动守护：OBS 在宽限期内重新运行，继续守护")
+                    obs_gone_since = None
 
                 if first_loop:
                     first_loop = False
@@ -1755,6 +2076,12 @@ class Guardian:
             self.out("")
             self.out("收到停止信号（Ctrl+C），正在收尾……")
         finally:
+            if tray is not None:
+                try:
+                    tray.close()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("关闭托盘图标时出错：%s", exc)
+                tray = None
             if ws is not None:
                 ws.close()
             if self.wallpaper.window_exists():
@@ -1762,6 +2089,8 @@ class Guardian:
                 self.out("已关闭壁纸窗口，守护结束。")
             else:
                 self.out("守护结束。")
+            if tray_exit:
+                self.out("已按托盘图标里的退出选项完成收尾（OBS 没有被关闭）。")
             log.info("守护结束")
 
 # ---------------------------------------------------------------------------
@@ -2245,8 +2574,8 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--list", dest="list_wallpapers", action="store_true", help="列出可选的壁纸")
     group.add_argument("--set-wallpaper", metavar="序号或路径", help="选择壁纸并保存（序号来自 --list）")
     group.add_argument("--set-resolution", metavar="宽x高", help="设置壁纸窗口分辨率并保存，例如 1920x1080")
-    group.add_argument("--run", action="store_true", help="直接开始守护（等同菜单 6）")
-    group.add_argument("--linked", action="store_true", help="联动守护（由一键关联的 OBS 快捷方式在后台调用；OBS 退出后自动结束）")
+    group.add_argument("--run", action="store_true", help="直接开始守护（等同菜单 6；右下角出现托盘图标，可用它退出）")
+    group.add_argument("--linked", action="store_true", help="联动守护（由一键关联的 OBS 快捷方式在后台调用；OBS 关闭后满 10 分钟仍未回来才自动结束）")
     group.add_argument("--open", dest="open_now", action="store_true", help="立即打开壁纸窗口（测试用，命令结束后窗口保持打开）")
     group.add_argument("--close", dest="close_now", action="store_true", help="关闭标题匹配的壁纸窗口")
     return parser
@@ -2338,10 +2667,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
         try:
             if linked:
-                log.info("联动守护启动：OBS 退出后将自动结束")
-                Guardian(cfg, we, out, config_path=CONFIG_PATH).run(exit_when_obs_stops=True, start_grace=20.0)
+                log.info("联动守护启动：OBS 关闭后保留 %g 秒宽限，期间每秒检查一次；超时才自动结束", LINKED_STOP_GRACE_SECONDS)
+                Guardian(cfg, we, out, config_path=CONFIG_PATH).run(
+                    exit_when_obs_stops=True, start_grace=20.0,
+                    close_grace=LINKED_STOP_GRACE_SECONDS, use_tray=True,
+                )
             else:
-                Guardian(cfg, we, out, config_path=CONFIG_PATH).run()
+                log.info("手动守护启动：启动时 OBS 没开也会一直等；OBS 运行过再关闭后，保留 %g 秒宽限，期间每秒检查一次，超时自动结束", LINKED_STOP_GRACE_SECONDS)
+                Guardian(cfg, we, out, config_path=CONFIG_PATH).run(
+                    exit_when_obs_stops=True, start_grace=None,
+                    close_grace=LINKED_STOP_GRACE_SECONDS, use_tray=True,
+                )
         finally:
             release_guardian_mutex(guard)
         return 0

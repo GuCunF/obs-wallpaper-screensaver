@@ -429,6 +429,25 @@ class FakeTime:
         pass
 
 
+class FakeTray:
+    """假托盘：pump 到第 exit_on_pump 次时模拟用户点了“退出”。"""
+
+    def __init__(self, exit_on_pump=None):
+        self.exit_requested = False
+        self.pump_calls = 0
+        self.close_calls = 0
+        self.hwnd = 12345
+        self.exit_on_pump = exit_on_pump
+
+    def pump(self):
+        self.pump_calls += 1
+        if self.exit_on_pump is not None and self.pump_calls >= self.exit_on_pump:
+            self.exit_requested = True
+
+    def close(self):
+        self.close_calls += 1
+
+
 class GuardianTests(unittest.TestCase):
     def setUp(self):
         self.server = FakeObsServer(password="secret", auth_required=True)
@@ -447,7 +466,8 @@ class GuardianTests(unittest.TestCase):
         return rows
 
     def _run(self, wallpaper, max_iterations, sleep_fn=None,
-             exit_when_obs_stops=False, start_grace=20.0):
+             exit_when_obs_stops=False, start_grace=20.0, close_grace=600.0,
+             use_tray=False, tray_factory=None):
         cfg = app.normalize_config({"wallpaper": "x", "obs_source_name": "屏保"})
         with mock.patch.object(app, "WallpaperController", lambda *a, **k: wallpaper), \
                 mock.patch.object(app, "get_process_snapshot", self._proc_snapshot), \
@@ -459,6 +479,7 @@ class GuardianTests(unittest.TestCase):
             g.run(
                 max_iterations=max_iterations, sleep_fn=sleep_fn or (lambda _s: None),
                 exit_when_obs_stops=exit_when_obs_stops, start_grace=start_grace,
+                close_grace=close_grace, use_tray=use_tray, tray_factory=tray_factory,
             )
         return "\n".join(self.out_lines)
 
@@ -646,7 +667,7 @@ class GuardianTests(unittest.TestCase):
 
         out = self._run(
             wp, max_iterations=10, sleep_fn=sleep_fn,
-            exit_when_obs_stops=True, start_grace=5.0,
+            exit_when_obs_stops=True, start_grace=5.0, close_grace=0.0,
         )
         self.assertEqual(wp.calls, ["open", "close"])
         self.assertFalse(wp.exists)
@@ -691,6 +712,143 @@ class GuardianTests(unittest.TestCase):
         self.assertNotIn("自动退出", out)
         self.assertNotIn("OBS 已退出", out)
 
+    def test_linked_keeps_tray_then_exits_after_10_minutes_with_1s_polls(self):
+        wp = FakeWallpaper(exists=False)
+        tray = FakeTray()
+        slept = []
+
+        def sleep_fn(seconds):
+            slept.append(seconds)
+            self.clock.t += seconds
+            if len(slept) == 1:
+                self.state["running"] = False
+
+        out = self._run(
+            wp, max_iterations=700, sleep_fn=sleep_fn,
+            exit_when_obs_stops=True, start_grace=5.0,
+            use_tray=True, tray_factory=lambda: tray,
+        )
+        # 发现 OBS 关闭后立刻收起壁纸窗口；10 分钟内不重开、不退出（托盘还在）。
+        self.assertEqual(wp.calls, ["open", "close"])
+        self.assertFalse(wp.exists)
+        self.assertEqual(slept[0], 0.5)               # 第一轮：OBS 在，正常轮询
+        self.assertEqual(slept[1:], [1.0] * 600)      # OBS 关闭后：每秒检查，满 600 秒才退出
+        self.assertEqual(tray.close_calls, 1)
+        self.assertEqual(tray.pump_calls, 602)        # 602 轮循环每轮都处理托盘消息
+        self.assertIn("保留 10 分钟（每秒检查一次）", out)
+        self.assertIn("已连续关闭 600 秒（满 10 分钟）", out)
+        self.assertIn("自动退出", out)
+        self.assertIn("托盘图标一起收起", out)
+
+    def test_linked_resumes_if_obs_returns_during_10_minute_grace(self):
+        wp = FakeWallpaper(exists=False)
+        tray = FakeTray()
+        slept = []
+        absent_polls = {"n": 0}
+
+        def sleep_fn(seconds):
+            slept.append(seconds)
+            self.clock.t += seconds
+            if len(slept) == 1:
+                self.state["running"] = False
+            elif seconds == 1.0:
+                absent_polls["n"] += 1
+                if absent_polls["n"] == 3:
+                    self.state["running"] = True
+
+        out = self._run(
+            wp, max_iterations=6, sleep_fn=sleep_fn,
+            exit_when_obs_stops=True, start_grace=5.0,
+            use_tray=True, tray_factory=lambda: tray,
+        )
+        # 第一次关窗只是在 OBS 缺席时收起；OBS 回来后重新开窗并巡逻，最后测试收尾再关一次。
+        self.assertEqual(wp.calls, ["open", "close", "open", "patrol", "close"])
+        self.assertEqual(absent_polls["n"], 3)
+        self.assertEqual(slept[1:4], [1.0, 1.0, 1.0])
+        self.assertEqual(tray.close_calls, 1)         # 全程只有一个托盘实例，直到最后收尾才移除
+        self.assertIn("OBS 已重新运行", out)
+        self.assertNotIn("已连续关闭", out)           # 没有走到超时退出
+        self.assertNotIn("托盘图标一起收起", out)
+        self.assertIn("壁纸窗口已打开", out)
+
+    def test_tray_exit_closes_wallpaper_immediately_without_touching_obs(self):
+        wp = FakeWallpaper(exists=False)
+        tray = FakeTray(exit_on_pump=2)
+        out = self._run(
+            wp, max_iterations=20, exit_when_obs_stops=True, start_grace=5.0,
+            use_tray=True, tray_factory=lambda: tray,
+        )
+        self.assertEqual(wp.calls, ["open", "close"])  # 只做了第一轮，没有继续等 OBS
+        self.assertFalse(wp.exists)
+        self.assertEqual(tray.pump_calls, 2)
+        self.assertEqual(tray.close_calls, 1)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertIn("收到托盘退出请求", out)
+        self.assertIn("OBS 没有被关闭", out)
+        self.assertNotIn("OBS 已退出", out)
+
+    def test_tray_failure_is_non_fatal_and_logged(self):
+        wp = FakeWallpaper(exists=False)
+        self.out_lines.clear()
+
+        def bad_tray():
+            raise OSError("模拟：任务栏不可用")
+
+        out = self._run(wp, max_iterations=1, use_tray=True, tray_factory=bad_tray)
+        self.assertEqual(wp.calls, ["open", "close"])
+        self.assertIn("托盘图标没能创建", out)
+        self.assertIn("模拟：任务栏不可用", out)
+        self.assertIn("打开壁纸窗口", out)
+
+    def test_manual_mode_waits_for_obs_without_start_timeout(self):
+        # 手动启动时 OBS 还没开：可以一直等（这里每次前进 100 秒，远超联动 20 秒上限）。
+        self.state["running"] = False
+        wp = FakeWallpaper(exists=False)
+        slept = {"n": 0}
+
+        def sleep_fn(seconds):
+            slept["n"] += 1
+            self.clock.t += 100.0
+            if slept["n"] == 2:
+                self.state["running"] = True
+
+        out = self._run(
+            wp, max_iterations=3, sleep_fn=sleep_fn,
+            exit_when_obs_stops=True, start_grace=None,
+            use_tray=True, tray_factory=lambda: FakeTray(),
+        )
+        # 两次“没看到 OBS”的等待后 OBS 出现，第三轮打开并巡检（轮末还有一次常规轮询间隔）。
+        self.assertEqual(slept["n"], 3)
+        self.assertEqual(wp.calls, ["open", "close"])
+        self.assertNotIn("等了", out)
+        self.assertNotIn("自动退出", out)
+
+    def test_manual_mode_auto_exits_after_10_minutes_of_obs_being_closed(self):
+        # 手动启动也一样：看到过 OBS 后它关闭，先收起壁纸窗口；保留 10 分钟、每秒检查，超时自动退。
+        wp = FakeWallpaper(exists=False)
+        tray = FakeTray()
+        slept = []
+
+        def sleep_fn(seconds):
+            slept.append(seconds)
+            self.clock.t += seconds
+            if len(slept) == 1:
+                self.state["running"] = False
+
+        out = self._run(
+            wp, max_iterations=700, sleep_fn=sleep_fn,
+            exit_when_obs_stops=True, start_grace=None,
+            use_tray=True, tray_factory=lambda: tray,
+        )
+        self.assertEqual(wp.calls, ["open", "close"])
+        self.assertEqual(slept[0], 0.5)
+        self.assertEqual(slept[1:], [1.0] * 600)
+        self.assertEqual(tray.close_calls, 1)
+        self.assertIn("保留 10 分钟（每秒检查一次）", out)
+        self.assertIn("已连续关闭 600 秒（满 10 分钟）", out)
+        self.assertIn("自动退出", out)
+        self.assertIn("托盘图标一起收起", out)
+
     @unittest.skipUnless(sys.platform == "win32", "Windows named mutex only")
     def test_guardian_mutex_blocks_duplicate_and_releases(self):
         name = f"Local\\OBSWp_Test_{os.getpid()}_{time.time_ns()}"
@@ -703,6 +861,97 @@ class GuardianTests(unittest.TestCase):
         h3 = app.acquire_guardian_mutex(name)
         self.assertTrue(h3)
         app.release_guardian_mutex(h3)
+
+
+@unittest.skipUnless(sys.platform == "win32", "托盘图标是 Windows API")
+class TrayIconTests(unittest.TestCase):
+    def test_only_button_up_events_open_the_menu(self):
+        tray = app.TrayIcon.__new__(app.TrayIcon)
+        tray._taskbar_created_msg = 0
+        tray._nid = None
+        shown = []
+        tray._show_menu = lambda hwnd: shown.append(hwnd)
+        # 悬停、按下、双击、右键菜单通知都不能弹菜单，否则会连弹两次或误弹。
+        for event in (0x0200, 0x0201, app.WM_LBUTTONDBLCLK, app.WM_CONTEXTMENU):
+            self.assertEqual(tray._wndproc(1234, app.TRAY_CALLBACK_MESSAGE, 1, event), 0)
+            self.assertEqual(shown, [])
+        for event in (app.WM_LBUTTONUP, app.WM_RBUTTONUP):
+            self.assertEqual(tray._wndproc(1234, app.TRAY_CALLBACK_MESSAGE, 1, event), 0)
+            self.assertEqual(shown[-1], 1234)
+        self.assertEqual(shown, [1234, 1234])
+
+    def test_real_tray_icon_create_pump_command_and_close(self):
+        tray = app.TrayIcon("OBS壁纸屏保 v0.3.1 自动测试图标")
+        try:
+            self.assertTrue(tray.hwnd)
+            self.assertTrue(tray._icon_added)
+            self.assertFalse(tray.exit_requested)
+            tray.pump()
+            self.assertFalse(tray.exit_requested)
+            # 模拟菜单命令消息：只置退出标志，不直接杀进程。
+            self.assertTrue(app.user32.PostMessageW(tray.hwnd, app.WM_COMMAND, app.TRAY_EXIT_COMMAND, 0))
+            tray.pump()
+            self.assertTrue(tray.exit_requested)
+        finally:
+            tray.close()
+        self.assertFalse(tray._icon_added)
+        self.assertIsNone(tray.hwnd)
+        tray.close()  # 重复清理必须安全
+        # 同一进程里可以再次创建（验证窗口类已正确注销、没有残留）
+        again = app.TrayIcon("再次创建")
+        try:
+            self.assertTrue(again.hwnd)
+            self.assertTrue(again._icon_added)
+        finally:
+            again.close()
+
+
+class MainTrayWiringTests(unittest.TestCase):
+    def _invoke(self, argv):
+        calls = []
+
+        class FakeGuardian:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def run(self, **kwargs):
+                calls.append(kwargs)
+
+        cfg = app.normalize_config({"wallpaper": "x", "obs_source_name": "屏保"})
+        with mock.patch.object(app, "setup_logging"), \
+                mock.patch.object(app, "load_config", return_value=cfg), \
+                mock.patch.object(app, "describe_wallpaper", return_value={"title": "x"}), \
+                mock.patch.object(app, "_we_for", return_value={"dir": "fake"}), \
+                mock.patch.object(app, "acquire_guardian_mutex", return_value=123), \
+                mock.patch.object(app, "release_guardian_mutex") as released, \
+                mock.patch.object(app, "Guardian", FakeGuardian):
+            rc = app.main(argv)
+        self.assertEqual(rc, 0)
+        released.assert_called_once_with(123)
+        return calls
+
+    def test_manual_run_turns_on_tray_and_keeps_waiting(self):
+        calls = self._invoke(["--run"])
+        self.assertEqual(calls, [{
+            "exit_when_obs_stops": True,
+            "start_grace": None,
+            "close_grace": app.LINKED_STOP_GRACE_SECONDS,
+            "use_tray": True,
+        }])
+        self.assertEqual(app.LINKED_STOP_GRACE_SECONDS, 600.0)
+        self.assertEqual(app.LINKED_ABSENT_POLL_SECONDS, 1.0)
+
+    def test_linked_run_turns_on_tray_and_uses_10_minute_grace(self):
+        calls = self._invoke(["--linked"])
+        self.assertEqual(calls, [{
+            "exit_when_obs_stops": True,
+            "start_grace": 20.0,
+            "close_grace": app.LINKED_STOP_GRACE_SECONDS,
+            "use_tray": True,
+        }])
+        self.assertEqual(app.LINKED_STOP_GRACE_SECONDS, 600.0)
+        self.assertEqual(app.LINKED_ABSENT_POLL_SECONDS, 1.0)
+        self.assertEqual(app.APP_VERSION, "0.3.1")
 
 
 @unittest.skipUnless(

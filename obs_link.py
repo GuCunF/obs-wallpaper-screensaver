@@ -8,6 +8,8 @@
   python -X utf8 obs_link.py --status   查看当前关联状态。
   python -X utf8 obs_link.py --start    联动启动（由改过的 OBS 快捷方式用 pythonw 调用）：
                                         没开 OBS 就先开 OBS，再在后台启动 --linked 守护。
+  python -X utf8 obs_link.py --pick-wallpaper
+                                        桌面「换壁纸」入口：选壁纸并通知后台守护即时切换。
 
 联动后的效果：
   * 点击 OBS 图标 → OBS 和壁纸屏保守护一起起来，没有黑框，任务栏仍只有你熟悉的 OBS。
@@ -40,6 +42,8 @@ IS_WINDOWS = sys.platform == "win32"
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
 
 MAIN_RE = re.compile(r"^OBS壁纸屏保_v(\d+(?:\.\d+)*)\.py$")
+PICKER_LNK_NAMES = ("换壁纸.lnk", "换壁纸 (OBS屏保).lnk")
+PICKER_DESCRIPTION = "OBS 壁纸屏保 · 换壁纸（OBS 不用改采集设置）"
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +78,22 @@ def pythonw_path() -> Path:
         return exe
     candidate = exe.with_name("pythonw.exe")
     return candidate if candidate.is_file() else exe
+
+
+def python_console_path(pythonw: Optional[str] = None) -> Path:
+    """找用来显示“换壁纸”控制台的 python.exe；找不到就退回当前解释器。"""
+    if pythonw:
+        exe = Path(str(pythonw))
+        if exe.name.lower() == "python.exe":
+            return exe
+        candidate = exe.with_name("python.exe")
+        if candidate.is_file():
+            return candidate
+    exe = Path(sys.executable).resolve()
+    if exe.name.lower() == "pythonw.exe":
+        candidate = exe.with_name("python.exe")
+        return candidate if candidate.is_file() else exe
+    return exe
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +208,16 @@ def is_our_link(info: dict[str, Any], launcher_path: Path = LAUNCHER_PATH) -> bo
     )
 
 
+def is_our_picker_link(info: dict[str, Any], launcher_path: Path = LAUNCHER_PATH) -> bool:
+    target = _norm_path(info.get("target", ""))
+    args = str(info.get("arguments", "") or "").lower()
+    return (
+        Path(target).name in ("python.exe", "pythonw.exe")
+        and launcher_path.name.lower() in args
+        and "--pick-wallpaper" in args
+    )
+
+
 # ---------------------------------------------------------------------------
 # 常用文件夹
 # ---------------------------------------------------------------------------
@@ -256,6 +286,66 @@ def _apply_link(path: Path, obs_exe: str, pythonw: str, launcher_path: Path,
     )
 
 
+def _picker_spec(python_exe: str, launcher_path: Path, icon_location: str) -> dict[str, Any]:
+    return {
+        "target": python_exe,
+        "arguments": f'-X utf8 "{launcher_path}" --pick-wallpaper',
+        "working_directory": str(launcher_path.parent),
+        "icon_location": icon_location,
+    }
+
+
+def _apply_picker_link(path: Path, python_exe: str, launcher_path: Path, icon_location: str,
+                       description: Optional[str] = None, window_style: Optional[int] = 1) -> None:
+    spec = _picker_spec(python_exe, launcher_path, icon_location)
+    write_shortcut(
+        path, spec["target"], spec["arguments"], spec["working_directory"], spec["icon_location"],
+        description=description or PICKER_DESCRIPTION, window_style=window_style or 1,
+    )
+
+
+def _ensure_picker_entry(
+    manifest: dict[str, Any], kind: str, label: str, directory: Path,
+    python_exe: str, launcher_path: Path, icon_location: str,
+) -> None:
+    """给旧版（v0.1.0）的关联记录补建「换壁纸」快捷方式；不覆盖同名的别人的文件。"""
+    existing = next(
+        (e for e in manifest["shortcuts"] if e.get("role") == "picker" and e.get("kind") == kind),
+        None,
+    )
+    if existing is not None:
+        path = Path(existing["path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _apply_picker_link(path, python_exe, launcher_path, existing.get("icon_location") or icon_location,
+                           existing.get("description"), existing.get("window_style"))
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    chosen: Optional[Path] = None
+    for name in PICKER_LNK_NAMES:
+        path = directory / name
+        if not path.exists():
+            chosen = path
+            break
+        info = read_shortcuts([path]).get(os.path.normcase(os.path.abspath(str(path))))
+        if info and is_our_picker_link(info, launcher_path):
+            chosen = path
+            break
+    if chosen is None:
+        for i in range(2, 100):
+            path = directory / f"换壁纸 (OBS屏保 {i}).lnk"
+            if not path.exists():
+                chosen = path
+                break
+    if chosen is None:
+        raise RuntimeError(f"桌面/开始菜单里叫“换壁纸”的快捷方式太多了，没法新建：{directory}")
+    _apply_picker_link(chosen, python_exe, launcher_path, icon_location)
+    manifest["shortcuts"].append({
+        "kind": kind, "role": "picker", "label": label, "path": str(chosen),
+        "backup": None, "created": True, "description": PICKER_DESCRIPTION,
+        "window_style": 1, "icon_location": icon_location, "original": None,
+    })
+
+
 # ---------------------------------------------------------------------------
 # 一键关联 / 取消关联 / 状态
 # ---------------------------------------------------------------------------
@@ -267,6 +357,8 @@ def link_shortcuts(
     state_path: Path = STATE_PATH,
     backup_dir: Path = BACKUP_DIR,
     pythonw: Optional[str] = None,
+    python: Optional[str] = None,
+    picker_icon: Optional[str] = None,
     launcher_path: Path = LAUNCHER_PATH,
     out: Callable[..., None] = print,
 ) -> int:
@@ -274,8 +366,13 @@ def link_shortcuts(
     state_path = Path(state_path)
     backup_dir = Path(backup_dir)
     pythonw = str(pythonw or pythonw_path())
+    python_exe = str(python or python_console_path(pythonw))
+    if not Path(python_exe).is_file():
+        out(f"找不到 python.exe：{python_exe}")
+        return 1
     launcher_path = Path(launcher_path).resolve()
     obs_exe = str(Path(obs_exe).resolve())
+    picker_icon_location = str(picker_icon or f"{python_exe},0")
     if not Path(obs_exe).is_file():
         out(f"找不到 OBS 程序：{obs_exe}")
         return 1
@@ -288,7 +385,8 @@ def link_shortcuts(
 
     existing_state = _load_state(state_path)
     if existing_state is not None:
-        # 已经关联过：按当前路径重新写一遍（幂等），不重复备份原始快捷方式。
+        # 已经关联过：按当前路径重新写一遍（幂等），不重复备份原始快捷方式；
+        # v0.1.0 的记录里没有“换壁纸”，这里顺便补齐桌面和开始菜单入口。
         for entry in existing_state["shortcuts"]:
             path = Path(entry["path"])
             try:
@@ -299,15 +397,34 @@ def link_shortcuts(
                         shutil.copy2(backup, path)
                 if path.exists() or entry.get("created"):
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    _apply_link(path, obs_exe, pythonw, launcher_path, entry.get("description"), entry.get("window_style"))
+                    if entry.get("role") == "picker":
+                        _apply_picker_link(
+                            path, python_exe, launcher_path,
+                            entry.get("icon_location") or picker_icon_location,
+                            entry.get("description"), entry.get("window_style"),
+                        )
+                    else:
+                        _apply_link(path, obs_exe, pythonw, launcher_path, entry.get("description"), entry.get("window_style"))
             except Exception as exc:  # noqa: BLE001
                 out(f"更新快捷方式失败：{path}\n  {exc}")
                 return 1
+        try:
+            for kind, label in (("desktop", "桌面「换壁纸」"), ("start_menu", "开始菜单「换壁纸」")):
+                directory = dirs.get(kind)
+                if directory:
+                    _ensure_picker_entry(
+                        existing_state, kind, label, Path(directory), python_exe, launcher_path, picker_icon_location,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            out(f"创建换壁纸快捷方式失败：{exc}")
+            return 1
         existing_state["obs_exe"] = obs_exe
         existing_state["pythonw"] = pythonw
+        existing_state["python"] = python_exe
         existing_state["launcher"] = str(launcher_path)
+        existing_state["version"] = 2
         _atomic_write_json(state_path, existing_state)
-        out("这些 OBS 入口已经关联过了（已刷新为当前程序位置）：")
+        out("这些入口已经关联过了（已刷新为当前程序位置）：")
         for entry in existing_state["shortcuts"]:
             out(f"  [{entry.get('label', entry.get('kind', '快捷方式'))}] {entry['path']}")
         out("不用重复操作。想恢复原样，请双击“一键取消关联OBS.cmd”。")
@@ -349,9 +466,10 @@ def link_shortcuts(
 
     backup_dir.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, Any] = {
-        "version": 1,
+        "version": 2,
         "obs_exe": obs_exe,
         "pythonw": pythonw,
+        "python": python_exe,
         "launcher": str(launcher_path),
         "shortcuts": [],
     }
@@ -398,13 +516,22 @@ def link_shortcuts(
             }
             manifest["shortcuts"].append(entry)
             _apply_link(created_link, obs_exe, pythonw, launcher_path, entry["description"], 1)
+        for kind, label in (("desktop", "桌面「换壁纸」"), ("start_menu", "开始菜单「换壁纸」")):
+            directory = dirs.get(kind)
+            if directory:
+                _ensure_picker_entry(
+                    manifest, kind, label, Path(directory), python_exe, launcher_path, picker_icon_location,
+                )
         _atomic_write_json(state_path, manifest)
     except Exception as exc:  # noqa: BLE001
         # 半路失败就按已写入的清单回滚，避免留下半关联状态。
         try:
             if manifest["shortcuts"]:
                 _atomic_write_json(state_path, manifest)
-                unlink_shortcuts(state_path=state_path, backup_dir=backup_dir, out=lambda *_a, **_k: None)
+                unlink_shortcuts(
+                    state_path=state_path, backup_dir=backup_dir, launcher_path=launcher_path,
+                    out=lambda *_a, **_k: None,
+                )
         except Exception:
             pass
         out(f"关联失败：{exc}")
@@ -419,6 +546,7 @@ def link_shortcuts(
     out("  · 点 OBS 图标：先开 OBS，再在后台自动启动壁纸屏保（没有黑框，不打扰你）。")
     out("  · 关闭 OBS：壁纸窗口自动收起，后台守护自动结束，不用手动关。")
     out("  · OBS 已经在运行时再点图标：不会重复开 OBS，也不会重复开守护。")
+    out("  · 桌面多了一个「换壁纸」图标：双击选壁纸，正在显示的画面马上跟着换，OBS 不用改设置。")
     out(f"原来的快捷方式已原样备份到：{backup_dir}")
     out("想恢复原样：双击同目录的“一键取消关联OBS.cmd”。")
     return 0
@@ -444,7 +572,12 @@ def unlink_shortcuts(
             if entry.get("created"):
                 if path.exists():
                     info = read_shortcuts([path]).get(os.path.normcase(os.path.abspath(str(path))))
-                    if info and is_our_link(info, Path(state.get("launcher", str(launcher_path)))):
+                    state_launcher = Path(state.get("launcher", str(launcher_path)))
+                    is_ours = bool(info and (
+                        is_our_picker_link(info, state_launcher)
+                        if entry.get("role") == "picker" else is_our_link(info, state_launcher)
+                    ))
+                    if is_ours:
                         path.unlink()
                         out(f"已删除联动时新建的快捷方式：{path}")
                     else:
@@ -498,7 +631,10 @@ def status_shortcuts(*, state_path: Path = STATE_PATH, out: Callable[..., None] 
     for entry in state["shortcuts"]:
         path = Path(entry["path"])
         info = infos.get(os.path.normcase(os.path.abspath(str(path))))
-        ok = bool(info and is_our_link(info, launcher))
+        ok = bool(info and (
+            is_our_picker_link(info, launcher)
+            if entry.get("role") == "picker" else is_our_link(info, launcher)
+        ))
         all_ok = all_ok and ok
         out(f"  [{'正常' if ok else '异常'}] {entry['label']}：{path}")
         if info and not ok:
@@ -579,13 +715,45 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--unlink", action="store_true", help="一键取消关联，恢复原快捷方式")
     group.add_argument("--status", action="store_true", help="查看关联状态")
     group.add_argument("--start", action="store_true", help="联动启动（内部使用）")
+    group.add_argument("--pick-wallpaper", action="store_true", help="换壁纸（桌面「换壁纸」图标，内部使用）")
     return parser
+
+
+def pick_wallpaper_cli() -> int:
+    """桌面「换壁纸」入口：用主程序的清单选择器，选完写配置并等后台守护回执。"""
+    if not IS_WINDOWS:
+        emit("这个助手目前只支持 Windows。")
+        return 2
+    rc = 1
+    try:
+        module, _main_py = load_main_module(APP_DIR)
+        module.setup_logging()
+        config_path = APP_DIR / "config.json"
+        cfg = module.load_config(config_path)
+        rc = module.run_wallpaper_picker(cfg, config_path=config_path, out=emit)
+    except KeyboardInterrupt:
+        emit("")
+        emit("已取消换壁纸。")
+        rc = 130
+    except Exception as exc:  # noqa: BLE001
+        emit(f"换壁纸时出错：{exc}")
+        rc = 1
+    finally:
+        # 双击快捷方式时控制台是新建的，不按回车就会一闪而过，来不及看结果。
+        try:
+            if sys.stdin is not None and sys.stdin.isatty():
+                input("\n按回车键关闭这个窗口……")
+        except (EOFError, KeyboardInterrupt):
+            emit("")
+    return rc
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.start:
         return start_linked()
+    if args.pick_wallpaper:
+        return pick_wallpaper_cli()
     if args.unlink:
         return unlink_shortcuts(out=emit)
     if args.status:
@@ -600,6 +768,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         module, _main_py = load_main_module(APP_DIR)
         cfg = module.load_config(APP_DIR / "config.json")
         obs_exe = module.discover_obs(str(cfg.get("obs_path") or ""))
+        we = module.discover_we(str(cfg.get("we_path") or ""))
     except Exception as exc:  # noqa: BLE001
         emit(f"准备关联时出错：{exc}")
         return 1
@@ -609,7 +778,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     emit(f"找到 OBS：{obs_exe}")
     emit(f"主程序：{find_main_script(APP_DIR).name}")
     emit("")
-    return link_shortcuts(obs_exe, out=emit)
+    picker_icon = f"{we['control_exe']},0" if we and we.get("control_exe") else None
+    return link_shortcuts(obs_exe, picker_icon=picker_icon, out=emit)
 
 
 if __name__ == "__main__":

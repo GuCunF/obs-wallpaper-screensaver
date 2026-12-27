@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""OBS 壁纸屏保 v0.1.0
+"""OBS 壁纸屏保 v0.2.0
 
 在 Wallpaper Engine 的独立无边框窗口里播放壁纸，窗口标题固定，
 供 OBS 的“窗口采集”稳定捕获；通过 OBS WebSocket 查询源是否在活动，
@@ -32,15 +32,19 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 APP_NAME = "OBS壁纸屏保"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"
 GUARDIAN_MUTEX_NAME = r"Local\OBSWallpaperScreensaver_Guardian"
+SWITCH_STATUS_NAME = "wallpaper_switch_status.json"
+PICKER_WAIT_SECONDS = 45.0
 
 DEFAULT_CONFIG = {
     "config_version": 1,
     "wallpaper": "",
+    # 每换一次壁纸就加 1。后台守护轮询这个数字，发现变了就即时换窗，OBS 不用改设置。
+    "wallpaper_generation": 0,
     "width": 1920,
     "height": 1080,
     # 注意：经实测，Wallpaper Engine 的命令行传中文标题会变成乱码（窗口标题变成 U+FFFD），
@@ -137,6 +141,11 @@ def normalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
             out[key] = cfg[key]
     out["wallpaper"] = str(out.get("wallpaper") or "").strip()
     try:
+        generation = int(out.get("wallpaper_generation", 0) or 0)
+    except (ValueError, TypeError):
+        generation = 0
+    out["wallpaper_generation"] = max(0, generation)
+    try:
         width, height = parse_resolution(f"{out['width']}x{out['height']}")
     except (ValueError, TypeError):
         width, height = 1920, 1080
@@ -187,6 +196,64 @@ def save_config(cfg: dict[str, Any], path: Optional[Path] = None) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     os.replace(tmp, path)
+
+
+def switch_status_path(config_path: Optional[Path] = None) -> Path:
+    path = Path(config_path) if config_path else CONFIG_PATH
+    return path.parent / SWITCH_STATUS_NAME
+
+
+def write_switch_status(
+    generation: int, status: str, wallpaper: str, message: str, config_path: Optional[Path] = None
+) -> None:
+    """给“换壁纸”小窗口留一张回执，让它在切换完成或回退后如实告诉用户结果。"""
+    path = switch_status_path(config_path)
+    payload = {
+        "generation": int(generation),
+        "status": str(status),
+        "wallpaper": str(wallpaper or ""),
+        "message": str(message or ""),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("写换壁纸回执失败：%s", exc)
+
+
+def read_switch_status(config_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    path = switch_status_path(config_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def same_wallpaper_path(a: str, b: str) -> bool:
+    a, b = str(a or "").strip(), str(b or "").strip()
+    if not a or not b:
+        return False
+    try:
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    except (OSError, ValueError):
+        return a.casefold() == b.casefold()
+
+
+def request_wallpaper_change(
+    cfg: dict[str, Any], wallpaper: str, config_path: Optional[Path] = None
+) -> int:
+    """保存新壁纸并递增“换壁纸代数”。正在运行的守护看到代数变化就会即时切换。"""
+    normalized = normalize_config(cfg)
+    normalized["wallpaper"] = str(wallpaper or "").strip()
+    normalized["wallpaper_generation"] = int(normalized["wallpaper_generation"]) + 1
+    save_config(normalized, config_path)
+    cfg.clear()
+    cfg.update(normalized)
+    return int(cfg["wallpaper_generation"])
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +384,26 @@ def release_guardian_mutex(handle: int) -> None:
         close(ctypes.c_void_p(handle))
     except Exception:
         pass
+
+
+def guardian_is_running(name: str = GUARDIAN_MUTEX_NAME) -> bool:
+    """只查看“有没有守护在跑”，不抢占也不创建互斥量。"""
+    if not IS_WINDOWS:
+        return False
+    try:
+        open_mutex = kernel32.OpenMutexW
+        open_mutex.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        open_mutex.restype = ctypes.c_void_p
+        handle = open_mutex(0x00100000, 0, name)  # SYNCHRONIZE
+        if not handle:
+            return False
+        close = kernel32.CloseHandle
+        close.argtypes = [ctypes.c_void_p]
+        close.restype = ctypes.c_int
+        close(handle)
+        return True
+    except Exception:
+        return False
 
 
 @dataclass
@@ -1303,12 +1390,170 @@ class WallpaperController:
 # 守护循环
 # ---------------------------------------------------------------------------
 class Guardian:
-    def __init__(self, cfg: dict[str, Any], we: dict[str, Any], out: Callable[..., None] = say):
+    def __init__(
+        self,
+        cfg: dict[str, Any],
+        we: dict[str, Any],
+        out: Callable[..., None] = say,
+        config_path: Optional[Path] = None,
+    ):
         self.cfg = cfg
         self.we = we
         self.out = out
         self.poll = float(cfg.get("poll_interval", 0.5))
         self.wallpaper = WallpaperController(we, cfg, out)
+        # 只有正式运行（或测试显式传入）时才轮询配置文件；这样旧的单元测试不会读到真实配置。
+        self.config_path = Path(config_path) if config_path else None
+        self.applied_gen = int(cfg.get("wallpaper_generation", 0) or 0)
+        self._config_warn_sig: Optional[str] = None
+        self._waiting_we_sig: Optional[str] = None
+
+    def _rollback_wallpaper_config(
+        self, old_wallpaper: str, failed_generation: int
+    ) -> tuple[Optional[int], Optional[int]]:
+        """把配置里的壁纸改回旧的，并把代数加 1（避免被当成一次新的失败请求）。
+
+        返回 (成功写回的代数或 None, 当前磁盘上看到的代数或 None)。
+        如果切换期间用户又选了一张（代数又变了），就不覆盖用户的新选择。
+        """
+        if self.config_path is None:
+            return None, None
+        try:
+            current = load_config(self.config_path)
+        except (ConfigError, OSError, ValueError) as exc:
+            log.error("换壁纸回退时读取配置失败：%s", exc)
+            return None, None
+        if int(current["wallpaper_generation"]) != failed_generation:
+            return None, int(current["wallpaper_generation"])
+        current["wallpaper"] = str(old_wallpaper or "")
+        current["wallpaper_generation"] = int(failed_generation) + 1
+        try:
+            save_config(current, self.config_path)
+        except OSError as exc:
+            log.error("换壁纸回退时写配置失败：%s", exc)
+            return None, int(failed_generation)
+        return int(current["wallpaper_generation"]), int(current["wallpaper_generation"])
+
+    def _sync_wallpaper_request(self, obs_running: bool, procs: list[ProcInfo]) -> str:
+        """检查 config.json 里有没有新的换壁纸请求。
+
+        返回：none / queued（OBS 没开，只记下）/ unchanged（已经是这张）/
+        switched（成功）/ rolled_back（失败并退回旧壁纸）/ waiting_we（等 WE 恢复）/
+        error（配置暂时读不了，保持现状）。
+        """
+        if self.config_path is None:
+            return "none"
+        try:
+            desired = load_config(self.config_path)
+        except (ConfigError, OSError, ValueError) as exc:
+            sig = str(exc)
+            if sig != self._config_warn_sig:
+                log.warning("换壁纸轮询：配置暂时读不出来，保持当前壁纸：%s", exc)
+                self._config_warn_sig = sig
+            return "error"
+        self._config_warn_sig = None
+        desired_gen = int(desired.get("wallpaper_generation", 0) or 0)
+        if desired_gen == self.applied_gen:
+            return "none"
+
+        active_cfg = getattr(self.wallpaper, "cfg", None) or self.cfg
+        active_path = str(active_cfg.get("wallpaper") or "")
+        desired_path = str(desired.get("wallpaper") or "")
+
+        if not obs_running:
+            new_active = dict(active_cfg)
+            new_active["wallpaper"] = desired_path
+            new_active["wallpaper_generation"] = desired_gen
+            self.wallpaper = WallpaperController(self.we, new_active, self.out)
+            self.cfg["wallpaper"] = desired_path
+            self.cfg["wallpaper_generation"] = desired_gen
+            self.applied_gen = desired_gen
+            message = "OBS 没有运行，已记下新壁纸；下次启动时自动使用它。"
+            write_switch_status(desired_gen, "queued", desired_path, message, self.config_path)
+            log.info("换壁纸请求（代数 %s）：OBS 未运行，只保存选择 %s", desired_gen, desired_path)
+            return "queued"
+
+        if same_wallpaper_path(desired_path, active_path):
+            self.applied_gen = desired_gen
+            write_switch_status(desired_gen, "unchanged", active_path, "这张壁纸已经在使用中。", self.config_path)
+            log.info("换壁纸请求（代数 %s）：已经是当前壁纸，不重新打开", desired_gen)
+            return "unchanged"
+
+        we_available = any(p.name in WE_PROCESS_NAMES for p in procs)
+        if not we_available:
+            sig = f"{desired_gen}:{desired_path}"
+            if sig != self._waiting_we_sig:
+                log.info("换壁纸请求（代数 %s）：Wallpaper Engine 暂不可用，等它恢复后再切", desired_gen)
+                self._waiting_we_sig = sig
+            return "waiting_we"
+
+        old_ctrl = self.wallpaper
+        old_active = dict(active_cfg)
+        new_active = dict(old_active)
+        new_active["wallpaper"] = desired_path
+        new_active["wallpaper_generation"] = desired_gen
+        new_ctrl = WallpaperController(self.we, new_active, self.out)
+        self.out("收到换壁纸请求，正在切换（OBS 窗口标题保持不变，不用改采集设置）……")
+        log.info("开始换壁纸：代数 %s，旧=%s，新=%s", desired_gen, active_path, desired_path)
+
+        failure = ""
+        old_still_open = False
+        try:
+            if old_ctrl.window_exists():
+                if not old_ctrl.close():
+                    failure = "原来的壁纸窗口没能正常关闭，为防止 OBS 画面丢失，这次不切换。"
+                    old_still_open = True
+            if not failure:
+                if new_ctrl.open():
+                    self.wallpaper = new_ctrl
+                    self.cfg["wallpaper"] = desired_path
+                    self.cfg["wallpaper_generation"] = desired_gen
+                    self.applied_gen = desired_gen
+                    message = "已切换成功，OBS 不用改任何设置。"
+                    write_switch_status(desired_gen, "switched", desired_path, message, self.config_path)
+                    log.info("换壁纸成功：代数 %s，当前=%s", desired_gen, desired_path)
+                    self.out("换壁纸成功：OBS 采集窗口没变，不用改任何设置。")
+                    return "switched"
+                failure = "新壁纸没能打开（可能文件损坏、Wallpaper Engine 不支持这个壁纸或超时），已退回原来的壁纸。"
+        except Exception as exc:  # noqa: BLE001 - 守护不能因为换壁纸异常而退出
+            failure = f"切换过程中出现异常（{exc}），已尽量退回原来的壁纸。"
+            log.exception("换壁纸过程中出现异常")
+
+        # ---- 失败：收拾新窗口，重新打开旧壁纸，并把配置文件改回旧壁纸 ----
+        self.wallpaper = old_ctrl
+        if not old_still_open:
+            try:
+                if new_ctrl.window_exists():
+                    new_ctrl.close()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("回退时清理新壁纸窗口失败：%s", exc)
+                failure += f" 清理新壁纸窗口时出错：{exc}。"
+            try:
+                restored = old_ctrl.open()
+            except Exception as exc:  # noqa: BLE001
+                restored = False
+                log.exception("回退时重新打开旧壁纸异常")
+            if not restored:
+                failure += " 旧壁纸重新打开也失败了，守护会继续重试旧壁纸。"
+
+        rollback_gen, disk_gen = self._rollback_wallpaper_config(active_path, desired_gen)
+        if rollback_gen is not None:
+            if isinstance(getattr(old_ctrl, "cfg", None), dict):
+                old_ctrl.cfg["wallpaper"] = active_path
+                old_ctrl.cfg["wallpaper_generation"] = rollback_gen
+            self.cfg["wallpaper"] = active_path
+            self.cfg["wallpaper_generation"] = rollback_gen
+            self.applied_gen = rollback_gen
+        elif disk_gen == desired_gen:
+            # 磁盘没写成功：这次先不反复重试坏壁纸；内存里仍是旧壁纸。
+            self.applied_gen = desired_gen
+            failure += " 配置文件没能写回，请检查磁盘或文件权限。"
+        # 否则说明切换期间用户又选了更新的壁纸：保留新请求，下一轮继续处理。
+
+        write_switch_status(desired_gen, "rolled_back", active_path, failure, self.config_path)
+        log.warning("换壁纸失败（代数 %s），已回退到 %s：%s", desired_gen, active_path, failure)
+        self.out("换壁纸失败，已自动退回原来的壁纸：" + failure)
+        return "rolled_back"
 
     def run(
         self,
@@ -1351,6 +1596,12 @@ class Guardian:
                 now = time.monotonic()
                 procs = get_process_snapshot()
                 obs_running = any(p.name in OBS_PROCESS_NAMES for p in procs)
+                switch_state = self._sync_wallpaper_request(obs_running, procs)
+                if switch_state == "switched":
+                    first_loop = False  # 新窗口刚按当前配置开好，不要再当“旧窗口”关掉
+                elif switch_state == "waiting_we":
+                    sleep_fn(poll)
+                    continue
                 if not obs_running:
                     if ws is not None:
                         ws.close()
@@ -1638,12 +1889,142 @@ def choose_wallpaper_interactive(cfg: dict[str, Any], out: Callable[..., None] =
             return False
         if raw.isdigit() and 1 <= int(raw) <= len(entries):
             chosen = entries[int(raw) - 1]
-            cfg["wallpaper"] = chosen.project
-            save_config(cfg)
+            request_wallpaper_change(cfg, chosen.project)
             out(f"已选择：{chosen.title}（{chosen.type_label}）")
             out("提示：壁纸自己的颜色/速度等设置要在 Wallpaper Engine 里调，本程序只负责在窗口里播放它。")
             return True
         out(f"请输入 1 到 {len(entries)} 之间的序号。")
+
+
+def filter_wallpapers(entries: list[WallpaperEntry], query: str) -> list[WallpaperEntry]:
+    """按空格分词；每个词都要能在 标题/类型/来源 里找到（不区分大小写）。"""
+    terms = [part.casefold() for part in str(query or "").split() if part.strip()]
+    if not terms:
+        return list(entries)
+    result: list[WallpaperEntry] = []
+    for entry in entries:
+        haystack = " ".join((entry.title, entry.type_label, entry.wtype, entry.origin)).casefold()
+        if all(term in haystack for term in terms):
+            result.append(entry)
+    return result
+
+
+def run_wallpaper_picker(
+    cfg: dict[str, Any],
+    config_path: Optional[Path] = None,
+    we: Optional[dict[str, Any]] = None,
+    out: Callable[..., None] = say,
+    ask: Callable[[str], str] = input,
+    poll_interval: float = 0.25,
+    wait_seconds: float = PICKER_WAIT_SECONDS,
+    guardian_running_fn: Optional[Callable[[], bool]] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    """桌面「换壁纸」入口：列清单 → 关键字筛选 → 即时切换（或保存给下次）。"""
+    we = we or _we_for(cfg, out)
+    if not we:
+        return 1
+    entries = discover_wallpapers(Path(we["dir"]))
+    if not entries:
+        out("没有找到可用的壁纸（场景/网页/视频）。请确认 Wallpaper Engine 里有已安装的壁纸。")
+        return 1
+    config_path = Path(config_path) if config_path else CONFIG_PATH
+    out("=" * 60)
+    out(f"  {APP_NAME} v{APP_VERSION} · 换壁纸")
+    out("  选一张，OBS 里的窗口标题和分辨率都不变，OBS 不用改设置。")
+    out("=" * 60)
+    current_title = "（尚未选择）"
+    if cfg.get("wallpaper"):
+        try:
+            current_title = describe_wallpaper(str(cfg["wallpaper"]))["title"]
+        except WallpaperError as exc:
+            current_title = f"（当前配置不可用：{exc}）"
+    out(f"当前壁纸：{current_title}")
+
+    query = ""
+    chosen: Optional[WallpaperEntry] = None
+    while True:
+        shown = filter_wallpapers(entries, query)
+        out("")
+        if query:
+            out(f"筛选“{query}”找到 {len(shown)} 张（★ 是当前在用；输入 * 看全部）：")
+        else:
+            out(f"已安装 {len(shown)} 张壁纸（★ 是当前在用）：")
+        for i, entry in enumerate(shown, 1):
+            title = entry.title.replace("\n", " ").strip()
+            mark = "★" if same_wallpaper_path(entry.project, str(cfg.get("wallpaper") or "")) else " "
+            out(f"  {i:>3}. {mark} [{entry.type_label}][{entry.origin}] {title}")
+        if not shown:
+            out("   （没有匹配的壁纸，换个关键字试试）")
+        try:
+            raw = ask("输入序号选择；输入关键字筛选（* 看全部，q 退出，直接回车也退出）：").strip()
+        except (EOFError, KeyboardInterrupt):
+            out("")
+            return 0
+        if raw.lower() in ("", "q", "quit", "exit"):
+            return 0
+        if raw == "*":
+            query = ""
+            continue
+        if raw.isdigit():
+            index = int(raw)
+            if 1 <= index <= len(shown):
+                chosen = shown[index - 1]
+                break
+            out(f"序号要在 1 到 {len(shown)} 之间。")
+            continue
+        query = raw
+        if not filter_wallpapers(entries, query):
+            out(f"没有名称/类型/来源包含“{query}”的壁纸。")
+
+    if same_wallpaper_path(chosen.project, str(cfg.get("wallpaper") or "")):
+        out(f"当前已经在用这张壁纸：{chosen.title}，不需要切换。")
+        return 0
+    try:
+        generation = request_wallpaper_change(cfg, chosen.project, config_path)
+    except OSError as exc:
+        out(f"没能保存壁纸配置：{exc}")
+        log.error("换壁纸保存配置失败：%s", exc)
+        return 1
+    out(f"已选择：{chosen.title}（{chosen.type_label}）")
+    log.info("换壁纸请求：%s（代数 %s）", chosen.title, generation)
+    is_running = (guardian_running_fn or guardian_is_running)()
+    if not is_running:
+        out("已保存。后台守护现在没在运行；下次启动 OBS / 联动守护时会用这张壁纸。")
+        return 0
+    out("已通知后台守护，正在换壁纸……")
+    deadline = time.monotonic() + max(0.1, float(wait_seconds))
+    while time.monotonic() < deadline:
+        status = read_switch_status(config_path)
+        if status and status.get("generation") == generation:
+            kind = str(status.get("status") or "")
+            message = str(status.get("message") or "")
+            if kind == "switched":
+                out("已切换成功！OBS 不用改任何设置。")
+                return 0
+            if kind == "unchanged":
+                out("这张壁纸已经在使用中。")
+                return 0
+            if kind == "queued":
+                out("已保存。" + (message or "OBS 当前没有运行，下次启动时生效。"))
+                return 0
+            if kind == "rolled_back":
+                out("换壁纸失败，已自动退回原来的壁纸。")
+                if message:
+                    out("原因：" + message)
+                return 1
+        # 回执文件万一没写成，再用配置本身兜底判断“是否被退回了旧壁纸”。
+        try:
+            latest = load_config(config_path)
+        except (ConfigError, OSError):
+            latest = None
+        if latest is not None and latest["wallpaper_generation"] != generation:
+            if not same_wallpaper_path(latest["wallpaper"], chosen.project):
+                out("换壁纸失败，已自动退回原来的壁纸。")
+                return 1
+        sleep_fn(poll_interval)
+    out("已提交，但暂时没收到后台守护的回执。可以过几秒看 OBS 画面；如果没变化，请查看 logs\\运行日志.log 或重启 OBS。")
+    return 0
 
 
 def settings_menu(cfg: dict[str, Any], out: Callable[..., None] = say, ask: Callable[[str], str] = input) -> None:
@@ -1793,7 +2174,7 @@ def interactive_menu(cfg: dict[str, Any], out: Callable[..., None] = say, ask: C
                     out("已经有一个壁纸屏保守护在运行（可能是联动启动的后台守护），本次不重复启动。")
                     continue
                 try:
-                    Guardian(cfg, we, out).run()
+                    Guardian(cfg, we, out, config_path=CONFIG_PATH).run()
                 finally:
                     release_guardian_mutex(guard)
         elif choice == "0":
@@ -1821,8 +2202,7 @@ def _select_wallpaper_by_value(cfg: dict[str, Any], value: str, out: Callable[..
             out(f"序号超出范围：找到 {len(entries)} 个壁纸，请输入 1 到 {len(entries)}。")
             return False
         chosen = entries[idx - 1]
-        cfg["wallpaper"] = chosen.project
-        save_config(cfg)
+        request_wallpaper_change(cfg, chosen.project)
         out(f"已选择：{chosen.title}（{chosen.type_label}）")
         return True
     p = Path(value)
@@ -1836,8 +2216,7 @@ def _select_wallpaper_by_value(cfg: dict[str, Any], value: str, out: Callable[..
     except WallpaperError as exc:
         out(str(exc))
         return False
-    cfg["wallpaper"] = str(p.resolve())
-    save_config(cfg)
+    request_wallpaper_change(cfg, str(p.resolve()))
     out(f"已选择：{info['title']}（{info['type']}）")
     return True
 
@@ -1947,9 +2326,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         try:
             if linked:
                 log.info("联动守护启动：OBS 退出后将自动结束")
-                Guardian(cfg, we, out).run(exit_when_obs_stops=True, start_grace=20.0)
+                Guardian(cfg, we, out, config_path=CONFIG_PATH).run(exit_when_obs_stops=True, start_grace=20.0)
             else:
-                Guardian(cfg, we, out).run()
+                Guardian(cfg, we, out, config_path=CONFIG_PATH).run()
         finally:
             release_guardian_mutex(guard)
         return 0

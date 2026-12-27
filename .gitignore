@@ -6,3 +6,5 @@ dist/
 *.zip
 obs_link_state.json
 obs_link_backups/
+_backup/
+wallpaper_switch_status.json

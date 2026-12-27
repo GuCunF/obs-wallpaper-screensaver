@@ -730,6 +730,8 @@ class ObsLinkTests(unittest.TestCase):
         self.pyw_dir.mkdir()
         self.pyw = self.pyw_dir / "pythonw.exe"
         self.pyw.write_bytes(b"fake-pythonw-for-link-test")
+        self.py = self.pyw_dir / "python.exe"
+        self.py.write_bytes(b"fake-python-for-link-test")
         self.state = self.tmp / "state" / "obs_link_state.json"
         self.backup = self.tmp / "state" / "obs_link_backups"
         self.launcher = BASE / "obs_link.py"
@@ -746,6 +748,7 @@ class ObsLinkTests(unittest.TestCase):
         rc = obs_link.link_shortcuts(
             str(self.obs_exe), dirs=self.dirs, state_path=self.state,
             backup_dir=self.backup, pythonw=str(self.pyw),
+            python=str(self.py), picker_icon=f"{self.obs_exe},0",
             launcher_path=self.launcher, out=lambda *a: msgs.append(" ".join(str(x) for x in a)),
         )
         return rc, "\n".join(msgs)
@@ -771,9 +774,24 @@ class ObsLinkTests(unittest.TestCase):
 
         state = obs_link._load_state(self.state)
         self.assertIsNotNone(state)
-        self.assertEqual(len(state["shortcuts"]), 3)
+        self.assertEqual(len(state["shortcuts"]), 5)
         self.assertEqual([e["created"] for e in state["shortcuts"]].count(False), 2)
-        self.assertEqual([e["created"] for e in state["shortcuts"]].count(True), 1)
+        self.assertEqual([e["created"] for e in state["shortcuts"]].count(True), 3)
+        picker_paths = [
+            self.dirs["desktop"] / "换壁纸.lnk",
+            self.dirs["start_menu"] / "换壁纸.lnk",
+        ]
+        picker_infos = obs_link.read_shortcuts(picker_paths)
+        self.assertEqual(len(picker_infos), 2)
+        for path in picker_paths:
+            info = picker_infos[os.path.normcase(os.path.abspath(str(path)))]
+            self.assertEqual(info["target"].lower(), str(self.py).lower())
+            self.assertIn("obs_link.py", info["arguments"])
+            self.assertTrue(info["arguments"].endswith("--pick-wallpaper"))
+            self.assertNotIn("pythonw.exe", info["arguments"].lower())
+            self.assertEqual(info["working_directory"], str(BASE))
+            self.assertEqual(info["icon_location"].lower(), f"{self.obs_exe},0".lower())
+            self.assertEqual(info["description"], obs_link.PICKER_DESCRIPTION)
         backup_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.backup.glob("*")}
         self.assertEqual(len(backup_hashes), 2)
         self.assertEqual((self.backup / "desktop_0_OBS.lnk.bak").read_bytes(), self.orig_desktop)
@@ -782,14 +800,14 @@ class ObsLinkTests(unittest.TestCase):
         rc2, out2 = self._link()
         self.assertEqual(rc2, 0, out2)
         self.assertIn("已经关联过", out2)
-        self.assertEqual(len(obs_link._load_state(self.state)["shortcuts"]), 3)
+        self.assertEqual(len(obs_link._load_state(self.state)["shortcuts"]), 5)
         self.assertEqual(
             {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.backup.glob("*")},
             backup_hashes,
         )
         status_msgs = []
         self.assertEqual(obs_link.status_shortcuts(state_path=self.state, out=status_msgs.append), 0)
-        self.assertEqual(sum("正常" in line for line in status_msgs), 3)
+        self.assertEqual(sum("正常" in line for line in status_msgs), 5)
 
         unlink_msgs = []
         rc3 = obs_link.unlink_shortcuts(state_path=self.state, backup_dir=self.backup, launcher_path=self.launcher, out=unlink_msgs.append)
@@ -797,8 +815,334 @@ class ObsLinkTests(unittest.TestCase):
         self.assertEqual((self.dirs["desktop"] / "OBS.lnk").read_bytes(), self.orig_desktop)
         self.assertEqual((self.dirs["taskbar"] / "OBS.lnk").read_bytes(), self.orig_taskbar)
         self.assertFalse(paths[2].exists())
+        self.assertFalse(picker_paths[0].exists())
+        self.assertFalse(picker_paths[1].exists())
         self.assertFalse(self.state.exists())
         self.assertFalse(self.backup.exists())
+
+    def test_picker_does_not_overwrite_foreign_link(self):
+        foreign = self.dirs["desktop"] / "换壁纸.lnk"
+        obs_link.write_shortcut(
+            foreign, r"C:\Windows\System32\notepad.exe", "我的笔记", str(self.tmp), "notepad.exe,0", "别人的快捷方式", 1,
+        )
+        foreign_bytes = foreign.read_bytes()
+        rc, out = self._link()
+        self.assertEqual(rc, 0, out)
+        # 同名的别人的文件绝对不动；自动改用备用名字。
+        self.assertEqual(foreign.read_bytes(), foreign_bytes)
+        fallback = self.dirs["desktop"] / "换壁纸 (OBS屏保).lnk"
+        self.assertTrue(fallback.exists())
+        info = obs_link.read_shortcuts([fallback])[os.path.normcase(os.path.abspath(str(fallback)))]
+        self.assertIn("--pick-wallpaper", info["arguments"])
+        # 开始菜单没有重名，直接用最好记的名字。
+        self.assertTrue((self.dirs["start_menu"] / "换壁纸.lnk").exists())
+        msgs = []
+        self.assertEqual(obs_link.unlink_shortcuts(state_path=self.state, backup_dir=self.backup, launcher_path=self.launcher, out=msgs.append), 0, msgs)
+        self.assertEqual(foreign.read_bytes(), foreign_bytes)
+        self.assertFalse(fallback.exists())
+        self.assertFalse((self.dirs["start_menu"] / "换壁纸.lnk").exists())
+
+    def test_v010_state_gets_picker_shortcuts_added(self):
+        from_old = self._link()
+        self.assertEqual(from_old[0], 0, from_old[1])
+        state = obs_link._load_state(self.state)
+        # 模拟 v0.1.0：记录里只有 3 个 OBS 入口，没有“换壁纸”。
+        state["shortcuts"] = [e for e in state["shortcuts"] if e.get("role") != "picker"]
+        state["version"] = 1
+        state.pop("python", None)
+        obs_link._atomic_write_json(self.state, state)
+        for folder in ("desktop", "start_menu"):
+            (self.dirs[folder] / "换壁纸.lnk").unlink()
+        backup_before = {p.name: p.read_bytes() for p in self.backup.glob("*")}
+        rc, out = self._link()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("已经关联过", out)
+        new_state = obs_link._load_state(self.state)
+        self.assertEqual(len(new_state["shortcuts"]), 5)
+        self.assertEqual([e.get("role") for e in new_state["shortcuts"]].count("picker"), 2)
+        self.assertEqual({p.name: p.read_bytes() for p in self.backup.glob("*")}, backup_before)
+        self.assertTrue((self.dirs["desktop"] / "换壁纸.lnk").exists())
+        self.assertTrue((self.dirs["start_menu"] / "换壁纸.lnk").exists())
+
+
+class WallpaperPickerTests(unittest.TestCase):
+    """v0.2.0 桌面「换壁纸」的清单选择、筛选和回执等待（不启动 WE/OBS）。"""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="obs_picker_unit_"))
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.config_path = self.tmp / "config.json"
+        self.entries = [
+            app.WallpaperEntry(str(self.tmp / "a" / "project.json"), "星空壁纸", "scene", "scene.json", "steam", "project.json"),
+            app.WallpaperEntry(str(self.tmp / "b" / "project.json"), "熔岩火焰", "video", "video.mp4", "local", "project.json"),
+            app.WallpaperEntry(str(self.tmp / "c" / "project.json"), "赛博城市", "web", "index.html", "workshop", "project.json"),
+        ]
+        self.titles = {e.project: e.title for e in self.entries}
+        self.out_lines = []
+
+    def _make_cfg(self, wallpaper=None, generation=0):
+        cfg = app.normalize_config({"wallpaper": str(wallpaper if wallpaper is not None else self.entries[0].project),
+                                    "wallpaper_generation": generation, "obs_source_name": "屏保"})
+        app.save_config(cfg, self.config_path)
+        return cfg
+
+    def _run(self, cfg, answers, guardian_running=False, sleep_fn=time.sleep, wait_seconds=45.0):
+        answers = iter(list(answers))
+
+        def fake_ask(_prompt):
+            try:
+                return next(answers)
+            except StopIteration as exc:
+                raise EOFError from exc
+
+        with mock.patch.object(app, "discover_wallpapers", return_value=[app.WallpaperEntry(**e.__dict__) for e in self.entries]), \
+                mock.patch.object(app, "describe_wallpaper", side_effect=lambda p: {"title": self.titles.get(str(p), "（未知）")}):
+            rc = app.run_wallpaper_picker(
+                cfg, config_path=self.config_path, we={"dir": str(self.tmp)}, out=lambda *a: self.out_lines.append(" ".join(str(x) for x in a)),
+                ask=fake_ask, poll_interval=0.25, wait_seconds=wait_seconds,
+                guardian_running_fn=(lambda: guardian_running) if not callable(guardian_running) else guardian_running,
+                sleep_fn=sleep_fn,
+            )
+        return rc, "\n".join(self.out_lines)
+
+    def test_filter_matches_title_type_and_origin_case_insensitively(self):
+        self.assertEqual([e.title for e in app.filter_wallpapers(self.entries, "")], ["星空壁纸", "熔岩火焰", "赛博城市"])
+        self.assertEqual([e.title for e in app.filter_wallpapers(self.entries, "火")], ["熔岩火焰"])
+        self.assertEqual([e.title for e in app.filter_wallpapers(self.entries, "local 视频")], ["熔岩火焰"])
+        self.assertEqual([e.title for e in app.filter_wallpapers(self.entries, "WORKSHOP web")], ["赛博城市"])
+        self.assertEqual(app.filter_wallpapers(self.entries, "不存在"), [])
+
+    def test_picker_saves_choice_when_guardian_not_running_and_marks_current(self):
+        cfg = self._make_cfg()
+        rc, out = self._run(cfg, ["火", "1"], guardian_running=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("★ [场景][steam] 星空壁纸", out)
+        self.assertIn("筛选“火”找到 1 张", out)
+        self.assertIn("已选择：熔岩火焰（视频）", out)
+        self.assertIn("后台守护现在没在运行", out)
+        disk = app.load_config(self.config_path)
+        self.assertEqual(disk["wallpaper"], self.entries[1].project)
+        self.assertEqual(disk["wallpaper_generation"], 1)
+
+        disk = app.load_config(self.config_path)
+        self.out_lines.clear()
+        rc2, out2 = self._run(disk, ["火", "1"], guardian_running=False)
+        self.assertEqual(rc2, 0, out2)
+        self.assertIn("当前壁纸：熔岩火焰", out2)
+        self.assertIn("★ [视频][local] 熔岩火焰", out2)
+        self.assertIn("当前已经在用这张壁纸", out2)
+        self.assertEqual(app.load_config(self.config_path)["wallpaper_generation"], 1)
+
+    def test_picker_reports_switched_and_rolled_back_receipts(self):
+        cfg = self._make_cfg()
+        app.write_switch_status(1, "switched", self.entries[1].project, "ok", self.config_path)
+        rc, out = self._run(cfg, ["2"], guardian_running=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("已切换成功", out)
+        self.assertEqual(app.load_config(self.config_path)["wallpaper_generation"], 1)
+        self.assertEqual(app.load_config(self.config_path)["wallpaper"], self.entries[1].project)
+
+        self.out_lines.clear()
+        cfg2 = self._make_cfg(generation=10)
+        def fake_read_with_rollback(path=None):
+            # 模拟真实守护：发现新壁纸打不开 → 把配置改回旧壁纸、代数加 1，并留下回执。
+            current = app.load_config(self.config_path)
+            if current["wallpaper_generation"] == 11:
+                current["wallpaper"] = self.entries[0].project
+                current["wallpaper_generation"] = 12
+                app.save_config(current, self.config_path)
+            return {"generation": 11, "status": "rolled_back", "wallpaper": self.entries[0].project,
+                    "message": "新壁纸打不开", "updated_at": "2026-12-27 00:00:00"}
+
+        with mock.patch.object(app, "read_switch_status", side_effect=fake_read_with_rollback):
+            rc2, out2 = self._run(cfg2, ["3"], guardian_running=True)
+        self.assertEqual(rc2, 1, out2)
+        self.assertIn("换壁纸失败，已自动退回原来的壁纸", out2)
+        self.assertIn("原因：新壁纸打不开", out2)
+        rolled_back = app.load_config(self.config_path)
+        self.assertEqual((rolled_back["wallpaper"], rolled_back["wallpaper_generation"]), (self.entries[0].project, 12))
+
+    def test_picker_reports_queued_and_timeout(self):
+        cfg = self._make_cfg()
+        app.write_switch_status(1, "queued", self.entries[1].project, "OBS 当前没有运行，下次启动时生效。", self.config_path)
+        rc, out = self._run(cfg, ["2"], guardian_running=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("已保存。OBS 当前没有运行", out)
+
+        self.out_lines.clear()
+        cfg2 = self._make_cfg(generation=20)
+        clock = {"t": 0.0}
+
+        def fake_sleep(seconds):
+            clock["t"] += seconds
+
+        with mock.patch.object(app.time, "monotonic", side_effect=lambda: clock["t"]):
+            rc2, out2 = self._run(cfg2, ["2"], guardian_running=True, sleep_fn=fake_sleep, wait_seconds=1.0)
+        self.assertEqual(rc2, 0, out2)
+        self.assertIn("暂时没收到后台守护的回执", out2)
+
+
+class GuardianHotSwitchTests(unittest.TestCase):
+    """v0.2.0 守护热切换：不重启 OBS、不改窗口标题，切换失败退回旧壁纸。"""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="obs_hot_switch_"))
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.config_path = self.tmp / "config.json"
+        self.old = str(self.tmp / "old" / "project.json")
+        self.new = str(self.tmp / "new" / "project.json")
+        self.out_lines = []
+
+    def _setup(self, old_open=("ok",), new_open=("ok",), old_close_ok=True, new_close_ok=True, old_exists=True):
+        plans = {self.old: list(old_open), self.new: list(new_open)}
+        close_ok = {self.old: old_close_ok, self.new: new_close_ok}
+        created = []
+
+        class HotWallpaper:
+            def __init__(self, we, cfg, out):
+                self.cfg = cfg
+                self.out = out
+                self.path = cfg["wallpaper"]
+                self.exists = False
+                self.calls = []
+                created.append(self)
+
+            def window_exists(self):
+                return self.exists
+
+            def open(self):
+                self.calls.append("open")
+                result = plans.get(self.path, ["ok"]).pop(0)
+                if result == "ok":
+                    self.exists = True
+                    return True
+                if result == "leave":
+                    self.exists = True
+                return False
+
+            def close(self):
+                self.calls.append("close")
+                if self.exists and not close_ok.get(self.path, True):
+                    return False
+                self.exists = False
+                return True
+
+            def patrol(self):
+                self.calls.append("patrol")
+
+            def describe(self):
+                return "假壁纸：" + pathlib.Path(self.path).parent.name
+
+        cfg = app.normalize_config({"wallpaper": self.old, "obs_source_name": "屏保", "wallpaper_generation": 0})
+        app.save_config(cfg, self.config_path)
+        self._patch = mock.patch.object(app, "WallpaperController", HotWallpaper)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+        self.guardian = app.Guardian(cfg, {"dir": "fake"}, lambda *a: self.out_lines.append(" ".join(str(x) for x in a)), config_path=self.config_path)
+        self.old_ctrl = self.guardian.wallpaper
+        self.old_ctrl.exists = old_exists
+        self.created = created
+        return self.guardian, self.old_ctrl
+
+    def _disk_request(self, wallpaper):
+        disk = app.load_config(self.config_path)
+        return app.request_wallpaper_change(disk, wallpaper, self.config_path)
+
+    @staticmethod
+    def _procs(we=True):
+        rows = [types.SimpleNamespace(name="obs64.exe")]
+        if we:
+            rows.append(types.SimpleNamespace(name="wallpaper64.exe"))
+        return rows
+
+    def _status(self):
+        return app.read_switch_status(self.config_path)
+
+    def test_successful_hot_switch_keeps_obs_and_updates_receipt(self):
+        guardian, old = self._setup()
+        self.assertEqual(self._disk_request(self.new), 1)
+        state = guardian._sync_wallpaper_request(True, self._procs())
+        self.assertEqual(state, "switched")
+        self.assertEqual(old.calls, ["close"])
+        self.assertIsNot(guardian.wallpaper, old)
+        self.assertEqual(guardian.wallpaper.calls, ["open"])
+        self.assertTrue(guardian.wallpaper.exists)
+        self.assertEqual(guardian.wallpaper.path, self.new)
+        self.assertEqual(guardian.applied_gen, 1)
+        self.assertEqual(guardian.cfg["wallpaper"], self.new)
+        status = self._status()
+        self.assertEqual((status["generation"], status["status"]), (1, "switched"))
+        self.assertIn("收到换壁纸请求", "\n".join(self.out_lines))
+        # 下一轮不再重复切换。
+        self.assertEqual(guardian._sync_wallpaper_request(True, self._procs()), "none")
+        self.assertEqual(old.calls, ["close"])
+
+    def test_same_wallpaper_marks_generation_without_reopening(self):
+        guardian, old = self._setup()
+        self.assertEqual(self._disk_request(self.old), 1)
+        self.assertEqual(guardian._sync_wallpaper_request(True, self._procs()), "unchanged")
+        self.assertEqual(old.calls, [])
+        self.assertEqual(guardian.applied_gen, 1)
+        self.assertEqual((self._status()["status"], self._status()["generation"]), ("unchanged", 1))
+
+    def test_failed_open_rolls_back_config_and_reopens_old_wallpaper(self):
+        guardian, old = self._setup(new_open=("leave",), old_open=("ok", "ok"))
+        self.assertEqual(self._disk_request(self.new), 1)
+        state = guardian._sync_wallpaper_request(True, self._procs())
+        self.assertEqual(state, "rolled_back")
+        self.assertIs(guardian.wallpaper, old)
+        self.assertEqual(old.calls, ["close", "open"])
+        self.assertTrue(old.exists)
+        new_ctrl = next(c for c in self.created if c.path == self.new)
+        self.assertEqual(new_ctrl.calls, ["open", "close"])   # 失败后留下的半截新窗口被清理
+        self.assertFalse(new_ctrl.exists)
+        disk = app.load_config(self.config_path)
+        self.assertEqual(disk["wallpaper"], self.old)
+        self.assertEqual(disk["wallpaper_generation"], 2)     # 回退后的代数，避免下一轮重复失败
+        self.assertEqual(guardian.applied_gen, 2)
+        self.assertEqual(guardian.cfg["wallpaper"], self.old)
+        status = self._status()
+        self.assertEqual((status["generation"], status["status"]), (1, "rolled_back"))
+        self.assertIn("已自动退回原来的壁纸", "\n".join(self.out_lines))
+        self.assertEqual(guardian._sync_wallpaper_request(True, self._procs()), "none")
+        self.assertEqual(old.calls, ["close", "open"])
+
+    def test_old_wallpaper_close_failure_aborts_switch_and_rolls_back_config(self):
+        guardian, old = self._setup(old_close_ok=False)
+        self.assertEqual(self._disk_request(self.new), 1)
+        state = guardian._sync_wallpaper_request(True, self._procs())
+        self.assertEqual(state, "rolled_back")
+        self.assertIs(guardian.wallpaper, old)
+        self.assertEqual(old.calls, ["close"])
+        self.assertTrue(old.exists)
+        new_ctrl = next(c for c in self.created if c.path == self.new)
+        self.assertEqual(new_ctrl.calls, [])
+        disk = app.load_config(self.config_path)
+        self.assertEqual((disk["wallpaper"], disk["wallpaper_generation"]), (self.old, 2))
+        self.assertEqual(self._status()["status"], "rolled_back")
+        self.assertIn("没能正常关闭", self._status()["message"])
+
+    def test_queued_when_obs_not_running(self):
+        guardian, old = self._setup()
+        self.assertEqual(self._disk_request(self.new), 1)
+        state = guardian._sync_wallpaper_request(False, [types.SimpleNamespace(name="wallpaper64.exe")])
+        self.assertEqual(state, "queued")
+        self.assertEqual(old.calls, [])
+        self.assertEqual(guardian.wallpaper.path, self.new)
+        self.assertEqual(guardian.applied_gen, 1)
+        self.assertEqual(guardian.cfg["wallpaper"], self.new)
+        self.assertEqual((self._status()["status"], self._status()["generation"]), ("queued", 1))
+
+    def test_waits_for_wallpaper_engine_before_switching(self):
+        guardian, old = self._setup()
+        self.assertEqual(self._disk_request(self.new), 1)
+        state = guardian._sync_wallpaper_request(True, self._procs(we=False))
+        self.assertEqual(state, "waiting_we")
+        self.assertIs(guardian.wallpaper, old)
+        self.assertEqual(old.calls, [])
+        self.assertEqual(guardian.applied_gen, 0)
+        self.assertIsNone(self._status())
+        self.assertEqual(guardian._sync_wallpaper_request(True, self._procs(we=True)), "switched")
 
 
 @unittest.skipUnless(sys.platform == "win32" and obs_link is not None, "联动启动测试需要 Windows 和 obs_link.py")

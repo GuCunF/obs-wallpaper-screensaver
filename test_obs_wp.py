@@ -10,7 +10,10 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
+import re
+import shutil
 import socket
 import struct
 import sys
@@ -22,11 +25,32 @@ import unittest
 from unittest import mock
 
 BASE = pathlib.Path(__file__).resolve().parent
-MAIN = BASE / "OBS壁纸屏保_v0.0.4.py"
+
+
+def _find_newest_main():
+    found = []
+    for p in BASE.glob("OBS壁纸屏保_v*.py"):
+        m = re.match(r"^OBS壁纸屏保_v(\d+(?:\.\d+)*)\.py$", p.name)
+        if m:
+            found.append((tuple(int(x) for x in m.group(1).split(".")), p))
+    if not found:
+        raise RuntimeError("找不到主程序 OBS壁纸屏保_v*.py")
+    return max(found)[1]
+
+
+MAIN = _find_newest_main()
 _spec = importlib.util.spec_from_file_location("obs_wp_app", MAIN)
 app = importlib.util.module_from_spec(_spec)
 sys.modules["obs_wp_app"] = app
 _spec.loader.exec_module(app)
+
+try:
+    import obs_link
+except Exception as _exc:  # pragma: no cover - 正常随包一定存在
+    obs_link = None
+    _OBS_LINK_IMPORT_ERROR = repr(_exc)
+else:
+    _OBS_LINK_IMPORT_ERROR = ""
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -422,7 +446,8 @@ class GuardianTests(unittest.TestCase):
             rows.append(app.ProcInfo(100, "obs64.exe", 0))
         return rows
 
-    def _run(self, wallpaper, max_iterations, sleep_fn=None):
+    def _run(self, wallpaper, max_iterations, sleep_fn=None,
+             exit_when_obs_stops=False, start_grace=20.0):
         cfg = app.normalize_config({"wallpaper": "x", "obs_source_name": "屏保"})
         with mock.patch.object(app, "WallpaperController", lambda *a, **k: wallpaper), \
                 mock.patch.object(app, "get_process_snapshot", self._proc_snapshot), \
@@ -431,7 +456,10 @@ class GuardianTests(unittest.TestCase):
             g = app.Guardian(cfg, {"dir": "fake"}, self.out_lines.append)
             g.wallpaper = wallpaper
             g.poll = 0.5
-            g.run(max_iterations=max_iterations, sleep_fn=sleep_fn or (lambda _s: None))
+            g.run(
+                max_iterations=max_iterations, sleep_fn=sleep_fn or (lambda _s: None),
+                exit_when_obs_stops=exit_when_obs_stops, start_grace=start_grace,
+            )
         return "\n".join(self.out_lines)
 
     def test_active_opens_patrols_and_cleans_up(self):
@@ -605,6 +633,242 @@ class GuardianTests(unittest.TestCase):
         self.assertNotIn("切换为 WGC", out)
         # 窗口照样打开并保留
         self.assertEqual(wp.calls, ["open", "patrol", "close"])
+
+    # ---- 联动模式（--linked）：OBS 关掉后守护自己收尾退出 ----
+    def test_linked_exits_and_closes_window_after_obs_stops(self):
+        wp = FakeWallpaper(exists=False)
+        slept = {"n": 0}
+
+        def sleep_fn(_seconds):
+            slept["n"] += 1
+            if slept["n"] == 1:
+                self.state["running"] = False
+
+        out = self._run(
+            wp, max_iterations=10, sleep_fn=sleep_fn,
+            exit_when_obs_stops=True, start_grace=5.0,
+        )
+        self.assertEqual(wp.calls, ["open", "close"])
+        self.assertFalse(wp.exists)
+        self.assertEqual(slept["n"], 1)  # 第二轮发现 OBS 没了就直接退出，不再空转
+        self.assertIn("OBS 已退出", out)
+        self.assertIn("自动结束", out)
+
+    def test_linked_times_out_if_obs_never_appears(self):
+        self.state["running"] = False
+        wp = FakeWallpaper(exists=True)
+
+        def sleep_fn(seconds):
+            self.clock.t += seconds
+
+        out = self._run(
+            wp, max_iterations=20, sleep_fn=sleep_fn,
+            exit_when_obs_stops=True, start_grace=1.0,
+        )
+        self.assertEqual(wp.calls, ["close"])
+        self.assertTrue(wp.calls and wp.calls[-1] == "close")
+        self.assertIn("等了 1 秒", out)
+        self.assertIn("自动退出", out)
+        self.assertNotIn("OBS 已退出", out)
+
+    def test_linked_waits_during_grace_and_runs_when_obs_appears(self):
+        self.state["running"] = False
+        wp = FakeWallpaper(exists=False)
+        slept = {"n": 0}
+
+        def sleep_fn(seconds):
+            slept["n"] += 1
+            self.clock.t += seconds
+            if slept["n"] == 1:
+                self.state["running"] = True
+
+        out = self._run(
+            wp, max_iterations=2, sleep_fn=sleep_fn,
+            exit_when_obs_stops=True, start_grace=5.0,
+        )
+        self.assertEqual(wp.calls[0], "open")
+        self.assertEqual(wp.calls[-1], "close")
+        self.assertNotIn("自动退出", out)
+        self.assertNotIn("OBS 已退出", out)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows named mutex only")
+    def test_guardian_mutex_blocks_duplicate_and_releases(self):
+        name = f"Local\\OBSWp_Test_{os.getpid()}_{time.time_ns()}"
+        h1 = app.acquire_guardian_mutex(name)
+        self.assertTrue(h1)
+        try:
+            self.assertIsNone(app.acquire_guardian_mutex(name))
+        finally:
+            app.release_guardian_mutex(h1)
+        h3 = app.acquire_guardian_mutex(name)
+        self.assertTrue(h3)
+        app.release_guardian_mutex(h3)
+
+
+@unittest.skipUnless(
+    sys.platform == "win32" and obs_link is not None,
+    "快捷方式关联测试需要 Windows 和同目录的 obs_link.py" + ("：" + _OBS_LINK_IMPORT_ERROR if _OBS_LINK_IMPORT_ERROR else ""),
+)
+class ObsLinkTests(unittest.TestCase):
+    """快捷方式关联测试只在临时目录里操作，绝不碰真实桌面/任务栏。"""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="obs_link_unit_"))
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.dirs = {
+            "desktop": self.tmp / "Desktop",
+            "taskbar": self.tmp / "TaskBar",
+            "start_menu": self.tmp / "Programs",
+        }
+        for folder in self.dirs.values():
+            folder.mkdir(parents=True)
+        self.obs_dir = self.tmp / "OBS"
+        self.obs_dir.mkdir()
+        self.obs_exe = self.obs_dir / "obs64.exe"
+        self.obs_exe.write_bytes(b"fake-obs-for-link-test")
+        self.pyw_dir = self.tmp / "Python"
+        self.pyw_dir.mkdir()
+        self.pyw = self.pyw_dir / "pythonw.exe"
+        self.pyw.write_bytes(b"fake-pythonw-for-link-test")
+        self.state = self.tmp / "state" / "obs_link_state.json"
+        self.backup = self.tmp / "state" / "obs_link_backups"
+        self.launcher = BASE / "obs_link.py"
+        obs_link.write_shortcut(
+            self.dirs["desktop"] / "OBS.lnk", str(self.obs_exe), "--original",
+            str(self.obs_dir), f"{self.obs_exe},0", "原版 OBS", 1,
+        )
+        shutil.copy2(self.dirs["desktop"] / "OBS.lnk", self.dirs["taskbar"] / "OBS.lnk")
+        self.orig_desktop = (self.dirs["desktop"] / "OBS.lnk").read_bytes()
+        self.orig_taskbar = (self.dirs["taskbar"] / "OBS.lnk").read_bytes()
+
+    def _link(self):
+        msgs = []
+        rc = obs_link.link_shortcuts(
+            str(self.obs_exe), dirs=self.dirs, state_path=self.state,
+            backup_dir=self.backup, pythonw=str(self.pyw),
+            launcher_path=self.launcher, out=lambda *a: msgs.append(" ".join(str(x) for x in a)),
+        )
+        return rc, "\n".join(msgs)
+
+    def test_link_is_idempotent_and_unlink_restores_original_bytes(self):
+        rc, out = self._link()
+        self.assertEqual(rc, 0, out)
+        paths = [
+            self.dirs["desktop"] / "OBS.lnk",
+            self.dirs["taskbar"] / "OBS.lnk",
+            self.dirs["start_menu"] / "OBS Studio.lnk",
+        ]
+        infos = obs_link.read_shortcuts(paths)
+        self.assertEqual(len(infos), 3)
+        for info in infos.values():
+            self.assertEqual(info["target"].lower(), str(self.pyw).lower())
+            self.assertIn("obs_link.py", info["arguments"])
+            self.assertTrue(info["arguments"].endswith("--start"))
+            self.assertEqual(info["working_directory"], str(BASE))
+            self.assertEqual(info["icon_location"].lower(), f"{self.obs_exe},0".lower())
+        desk_info = obs_link.read_shortcuts([paths[0]])[os.path.normcase(os.path.abspath(str(paths[0])))]
+        self.assertEqual(desk_info["description"], "原版 OBS")
+
+        state = obs_link._load_state(self.state)
+        self.assertIsNotNone(state)
+        self.assertEqual(len(state["shortcuts"]), 3)
+        self.assertEqual([e["created"] for e in state["shortcuts"]].count(False), 2)
+        self.assertEqual([e["created"] for e in state["shortcuts"]].count(True), 1)
+        backup_hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.backup.glob("*")}
+        self.assertEqual(len(backup_hashes), 2)
+        self.assertEqual((self.backup / "desktop_0_OBS.lnk.bak").read_bytes(), self.orig_desktop)
+
+        # 再点一次“一键关联”：不重复备份、不重复添加，只刷新到当前程序位置
+        rc2, out2 = self._link()
+        self.assertEqual(rc2, 0, out2)
+        self.assertIn("已经关联过", out2)
+        self.assertEqual(len(obs_link._load_state(self.state)["shortcuts"]), 3)
+        self.assertEqual(
+            {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.backup.glob("*")},
+            backup_hashes,
+        )
+        status_msgs = []
+        self.assertEqual(obs_link.status_shortcuts(state_path=self.state, out=status_msgs.append), 0)
+        self.assertEqual(sum("正常" in line for line in status_msgs), 3)
+
+        unlink_msgs = []
+        rc3 = obs_link.unlink_shortcuts(state_path=self.state, backup_dir=self.backup, launcher_path=self.launcher, out=unlink_msgs.append)
+        self.assertEqual(rc3, 0, unlink_msgs)
+        self.assertEqual((self.dirs["desktop"] / "OBS.lnk").read_bytes(), self.orig_desktop)
+        self.assertEqual((self.dirs["taskbar"] / "OBS.lnk").read_bytes(), self.orig_taskbar)
+        self.assertFalse(paths[2].exists())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.backup.exists())
+
+
+@unittest.skipUnless(sys.platform == "win32" and obs_link is not None, "联动启动测试需要 Windows 和 obs_link.py")
+class LinkStartTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="obs_link_start_"))
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.obs_exe = self.tmp / "OBS" / "obs64.exe"
+        self.obs_exe.parent.mkdir()
+        self.obs_exe.write_bytes(b"fake")
+        self.pyw = self.tmp / "Python" / "pythonw.exe"
+        self.pyw.parent.mkdir()
+        self.pyw.write_bytes(b"fake")
+        self.main_py = self.tmp / "OBS壁纸屏保_v9.9.9.py"
+        self.calls = []
+
+        def fake_popen(args, **kwargs):
+            self.calls.append((list(args), kwargs))
+            return types.SimpleNamespace(pid=9000 + len(self.calls))
+
+        self.fake_popen = fake_popen
+
+    def _module(self, running=False, obs=...):
+        rows = [types.SimpleNamespace(name="obs64.exe")] if running else []
+        return types.SimpleNamespace(
+            load_config=lambda _path: {"obs_path": str(self.obs_exe)},
+            discover_obs=(lambda _p: str(self.obs_exe)) if obs is ... else (lambda _p: obs),
+            get_process_snapshot=lambda: rows,
+            OBS_PROCESS_NAMES=("obs64.exe",),
+        )
+
+    def _start(self, module):
+        with mock.patch.object(obs_link, "find_main_script", return_value=self.main_py):
+            return obs_link.start_linked(
+                base_dir=self.tmp, pythonw=str(self.pyw), popen=self.fake_popen, module=module,
+            )
+
+    def test_starts_obs_then_background_guardian(self):
+        rc = self._start(self._module(running=False))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.calls), 2)
+        args0, kw0 = self.calls[0]
+        self.assertEqual(args0, [str(self.obs_exe)])
+        self.assertEqual(kw0.get("cwd"), str(self.obs_exe.parent))
+        args1, kw1 = self.calls[1]
+        self.assertEqual(args1, [str(self.pyw), str(self.main_py), "--linked"])
+        self.assertEqual(kw1.get("cwd"), str(self.tmp))
+        self.assertEqual(kw1.get("creationflags"), obs_link.CREATE_NO_WINDOW)
+        self.assertEqual(kw1.get("stdout"), -3)   # subprocess.DEVNULL
+        self.assertEqual(kw1.get("stderr"), -3)
+        self.assertEqual(kw1.get("stdin"), -3)
+        self.assertNotIn("shell", kw1)
+        log = (self.tmp / "logs" / "联动启动日志.log").read_text(encoding="utf-8")
+        self.assertIn("正在打开 OBS", log)
+        self.assertIn("pid=9002", log)
+
+    def test_does_not_launch_second_obs_when_already_running(self):
+        rc = self._start(self._module(running=True))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], [str(self.pyw), str(self.main_py), "--linked"])
+        log = (self.tmp / "logs" / "联动启动日志.log").read_text(encoding="utf-8")
+        self.assertIn("OBS 已经在运行", log)
+
+    def test_missing_obs_is_logged_and_not_launched(self):
+        rc = self._start(self._module(obs=None))
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.calls, [])
+        log = (self.tmp / "logs" / "联动启动日志.log").read_text(encoding="utf-8")
+        self.assertIn("没找到 OBS", log)
 
 
 if __name__ == "__main__":

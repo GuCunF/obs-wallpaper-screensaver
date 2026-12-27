@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""OBS 壁纸屏保 v0.0.3
+"""OBS 壁纸屏保 v0.1.0
 
 在 Wallpaper Engine 的独立无边框窗口里播放壁纸，窗口标题固定，
 供 OBS 的“窗口采集”稳定捕获；通过 OBS WebSocket 查询源是否在活动，
 仅用来显示状态。只要 OBS 在运行，就让壁纸窗口保持打开（不管源有没有
 在用它），这样第一次配置时 OBS 的窗口下拉列表里一定能选到它。
+另有两种守护模式：手动 --run 常驻等待 OBS；--linked 由联动快捷方式启动，
+看到 OBS 退出后自动收尾结束。用同目录的 obs_link.py 一键关联/取消关联。
 仅使用 Python 标准库。
 """
 from __future__ import annotations
@@ -30,10 +32,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 APP_NAME = "OBS壁纸屏保"
-APP_VERSION = "0.0.4"
+APP_VERSION = "0.1.0"
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / "logs"
+GUARDIAN_MUTEX_NAME = r"Local\OBSWallpaperScreensaver_Guardian"
 
 DEFAULT_CONFIG = {
     "config_version": 1,
@@ -71,7 +74,13 @@ class WallpaperError(Exception):
 # ---------------------------------------------------------------------------
 
 def say(*args: Any) -> None:
-    print(*args, flush=True)
+    # pythonw.exe 下没有控制台，sys.stdout 可能为 None；这时安静跳过，不影响文件日志。
+    if sys.stdout is None:
+        return
+    try:
+        print(*args, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def setup_logging() -> None:
@@ -270,6 +279,44 @@ def enable_dpi_awareness() -> None:
             user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+def acquire_guardian_mutex(name: str = GUARDIAN_MUTEX_NAME) -> Optional[int]:
+    """同一 Windows 登录会话里只允许一个守护在跑。
+
+    返回句柄（整数）；如果已经有一个实例持有同名互斥量则返回 None。
+    非 Windows 环境或 API 不可用时返回 0（不加锁，继续运行）。
+    """
+    if not IS_WINDOWS:
+        return 0
+    try:
+        create = kernel32.CreateMutexW
+        create.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        create.restype = ctypes.c_void_p
+        handle = create(None, 0, name)
+        if not handle:
+            return 0
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            close = kernel32.CloseHandle
+            close.argtypes = [ctypes.c_void_p]
+            close.restype = ctypes.c_int
+            close(handle)
+            return None
+        return int(handle)
+    except Exception:
+        return 0
+
+
+def release_guardian_mutex(handle: int) -> None:
+    if not IS_WINDOWS or not handle:
+        return
+    try:
+        close = kernel32.CloseHandle
+        close.argtypes = [ctypes.c_void_p]
+        close.restype = ctypes.c_int
+        close(ctypes.c_void_p(handle))
+    except Exception:
+        pass
 
 
 @dataclass
@@ -1263,7 +1310,19 @@ class Guardian:
         self.poll = float(cfg.get("poll_interval", 0.5))
         self.wallpaper = WallpaperController(we, cfg, out)
 
-    def run(self, max_iterations: Optional[int] = None, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+    def run(
+        self,
+        max_iterations: Optional[int] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        exit_when_obs_stops: bool = False,
+        start_grace: float = 20.0,
+    ) -> None:
+        """守护主循环。
+
+        exit_when_obs_stops=False（手动 --run）：OBS 不在时继续等，直到 Ctrl+C。
+        exit_when_obs_stops=True（联动 --linked）：启动后最多等 start_grace 秒让 OBS
+        出现；一旦看到过 OBS，之后 OBS 退出就自动收尾结束，不用手动关。
+        """
         host, port, password = resolve_ws_settings(self.cfg)
         source = str(self.cfg["obs_source_name"])
         title = str(self.cfg["window_title"])
@@ -1279,6 +1338,8 @@ class Guardian:
         req_warned_sig: Optional[str] = None
         last_state: Optional[bool] = None
         obs_was_running: Optional[bool] = None
+        obs_seen = False
+        started_at = time.monotonic()
         next_open_attempt = 0.0
         first_loop = True
         iteration = 0
@@ -1304,9 +1365,19 @@ class Guardian:
                     req_warned_sig = None
                     last_state = None
                     wgc_checked = False
+                    if exit_when_obs_stops:
+                        if obs_seen:
+                            self.out("OBS 已退出 → 联动守护自动结束，壁纸窗口已收起，不用手动关闭。")
+                            log.info("联动守护：OBS 已退出，自动结束")
+                            break
+                        if time.monotonic() - started_at >= start_grace:
+                            self.out(f"联动守护等了 {start_grace:g} 秒仍没看到 OBS 启动 → 自动退出。")
+                            log.info("联动守护：等待 OBS 启动超时（%g 秒），退出", start_grace)
+                            break
                     sleep_fn(poll)
                     continue
                 obs_was_running = True
+                obs_seen = True
 
                 if first_loop:
                     first_loop = False
@@ -1717,7 +1788,14 @@ def interactive_menu(cfg: dict[str, Any], out: Callable[..., None] = say, ask: C
                 continue
             we = _we_for(cfg, out)
             if we:
-                Guardian(cfg, we, out).run()
+                guard = acquire_guardian_mutex()
+                if guard is None:
+                    out("已经有一个壁纸屏保守护在运行（可能是联动启动的后台守护），本次不重复启动。")
+                    continue
+                try:
+                    Guardian(cfg, we, out).run()
+                finally:
+                    release_guardian_mutex(guard)
         elif choice == "0":
             we = discover_we(cfg.get("we_path", ""))
             if we:
@@ -1776,6 +1854,7 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--set-wallpaper", metavar="序号或路径", help="选择壁纸并保存（序号来自 --list）")
     group.add_argument("--set-resolution", metavar="宽x高", help="设置壁纸窗口分辨率并保存，例如 1920x1080")
     group.add_argument("--run", action="store_true", help="直接开始守护（等同菜单 6）")
+    group.add_argument("--linked", action="store_true", help="联动守护（由一键关联的 OBS 快捷方式在后台调用；OBS 退出后自动结束）")
     group.add_argument("--open", dest="open_now", action="store_true", help="立即打开壁纸窗口（测试用，命令结束后窗口保持打开）")
     group.add_argument("--close", dest="close_now", action="store_true", help="关闭标题匹配的壁纸窗口")
     return parser
@@ -1835,19 +1914,44 @@ def main(argv: Optional[list[str]] = None) -> int:
             say("壁纸窗口已打开：" + ctl.describe())
             return 0
         return 1
-    if args.run:
+    if args.run or args.linked:
+        linked = bool(args.linked)
+        if linked:
+            # pythonw 后台运行时没有控制台；错误只写日志，不弹窗打扰。
+            out: Callable[..., None] = lambda *_a, **_k: None
+        else:
+            out = say
         if not cfg.get("wallpaper"):
-            say("还没有选择壁纸。请先运行程序，在菜单里选 1；或者用 --set-wallpaper。")
+            if linked:
+                log.error("联动守护未能启动：还没有选择壁纸")
+            out("还没有选择壁纸。请先运行程序，在菜单里选 1；或者用 --set-wallpaper。")
             return 1
         try:
             describe_wallpaper(cfg["wallpaper"])
         except WallpaperError as exc:
-            say(str(exc))
+            if linked:
+                log.error("联动守护未能启动：%s", exc)
+            out(str(exc))
             return 1
-        we = _we_for(cfg)
+        we = _we_for(cfg, out)
         if not we:
+            if linked:
+                log.error("联动守护未能启动：没找到 Wallpaper Engine")
             return 1
-        Guardian(cfg, we).run()
+        guard = acquire_guardian_mutex()
+        if guard is None:
+            if not linked:
+                out("已经有一个壁纸屏保守护在运行（可能是联动启动的后台守护），本次不重复启动。")
+            log.info("已有守护实例在运行，本次不重复启动（linked=%s）", linked)
+            return 0
+        try:
+            if linked:
+                log.info("联动守护启动：OBS 退出后将自动结束")
+                Guardian(cfg, we, out).run(exit_when_obs_stops=True, start_grace=20.0)
+            else:
+                Guardian(cfg, we, out).run()
+        finally:
+            release_guardian_mutex(guard)
         return 0
     return interactive_menu(cfg)
 

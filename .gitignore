@@ -4,3 +4,5 @@ config.json
 logs/
 dist/
 *.zip
+obs_link_state.json
+obs_link_backups/
